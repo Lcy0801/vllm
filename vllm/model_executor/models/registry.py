@@ -1022,6 +1022,7 @@ class _ModelInfo:
     supports_kv_cache_grouping: bool
     supported_video_pruning_methods: tuple[str, ...]
     supports_mm_device_do_normalize: bool
+    supports_mm_device_processor: bool
     # Fully-qualified name of `SpeculativeDraftModel.speculator_config_class`.
     speculator_config_class: str | None
     # Whether a draft model may reuse the target's input embedding under PP.
@@ -1063,6 +1064,9 @@ class _ModelInfo:
             ),
             supports_mm_device_do_normalize=getattr(
                 model, "supports_mm_device_do_normalize", False
+            ),
+            supports_mm_device_processor=getattr(
+                model, "supports_mm_device_processor", False
             ),
             speculator_config_class=(
                 f"{config_cls.__module__}.{config_cls.__qualname__}"

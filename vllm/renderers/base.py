@@ -39,7 +39,10 @@ from vllm.multimodal.cache import (
     processor_cache_from_config,
     processor_only_cache_from_config,
 )
-from vllm.multimodal.gpu_ipc_memory import maybe_init_mm_gpu_ipc_pool
+from vllm.multimodal.gpu_ipc_memory import (
+    lease_inflight_mm_kwargs,
+    maybe_init_mm_gpu_ipc_pool,
+)
 from vllm.multimodal.media.connector import merge_media_io_kwargs
 from vllm.multimodal.parse import (
     MultiModalDataItems,
@@ -224,6 +227,7 @@ class BaseRenderer(ABC, Generic[_T]):
                 maybe_init_mm_gpu_ipc_pool(
                     mm_config.mm_ipc_gpu_memory_gb,
                     config.parallel_config._api_process_count,
+                    needs_work_pool=mm_config.uses_accelerator_processor(),
                 )
 
             with set_default_torch_num_threads():
@@ -1064,6 +1068,10 @@ class BaseRenderer(ABC, Generic[_T]):
 
         self.update_mm_cache_stats()
 
+        lease, mm_kwargs = lease_inflight_mm_kwargs(mm_inputs["mm_kwargs"])
+        mm_inputs["mm_kwargs"] = mm_kwargs
+        if lease is not None:
+            mm_inputs["mm_gpu_lease"] = lease
         return mm_inputs
 
     def _process_tokens(

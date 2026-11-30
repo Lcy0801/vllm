@@ -494,11 +494,15 @@ class MultiModalConfig:
     mm_ipc_gpu_memory_gb: float = Field(default=0, ge=0)
     """Amount of GPU memory (in GiB) sequestered on the engine's device for
     GPU-side multimodal work in the API-server (frontend) process, such as
-    hardware video decoding.
+    hardware image and video decoding, or running the multi-modal processor
+    on the accelerator.
 
     This budget is carved out of the engine's KV-cache memory so the headroom
-    physically exists, and frontend GPU decode paths acquire from a blocking
-    byte-counting semaphore of this size before allocating on the device.
+    physically exists. When the processor runs on the accelerator, half of it
+    backs decoded media and processor output that stay resident while a request
+    is in flight, and the other half backs the transient peak of a processor
+    call. A request whose share does not fit takes the CPU path for that step
+    instead of waiting or failing; see `docs/features/multimodal_inputs.md`.
 
     Set to `0` (default) to disable frontend GPU multimodal memory gating."""
 
@@ -648,22 +652,35 @@ class MultiModalConfig:
                 'torch device such as "cpu", "cuda" or "cuda:0".'
             ) from None
 
-    def validate_mm_processor_device(self, ec_config: ECTransferConfig | None) -> None:
+    def validate_mm_processor_device(
+        self,
+        ec_config: ECTransferConfig | None,
+        *,
+        supports_device_processor: bool = False,
+    ) -> None:
         """Check `mm_processor_kwargs["device"]` for this deployment.
 
         The only place the requested device is validated, so it runs even on a
         CPU-only platform: the value is parsed before any early return.
+
+        The accelerator is accepted where the processor has the device to
+        itself (an encode-only instance of an encode/prefill/decode
+        deployment) or, on an instance that also runs the language model, where
+        the model opts in and device tensors are budgeted and handed over
+        without a copy.
 
         Args:
             ec_config: The deployment's EC config, or None when it is not an
                 encode/prefill/decode deployment. Passed in because it is not
                 reachable from here, and because a field assigned after
                 construction would not re-trigger this config's validators.
+            supports_device_processor: Whether the model declares that its
+                processor accepts tensors on the accelerator.
 
         Raises:
             ValueError: If the requested device is not a torch device, or if it
                 is the accelerator on an instance that also runs the language
-                model.
+                model without meeting the requirements for shared devices.
 
         """
         from vllm.platforms import current_platform
@@ -676,27 +693,102 @@ class MultiModalConfig:
             return
 
         if ec_config is None or not ec_config.is_encode_only:
-            raise ValueError(
-                f"Cannot run the multi-modal processor on {device_type!r}: this "
-                "instance also runs the language model. The processor would "
-                "share the device with the model's forward pass, so its "
-                "transform kernels contend with that compute, and because it "
-                "runs in the API-server process its allocations are outside the "
-                "memory the engine profiled for its KV cache -- risking OOM or "
-                "a silently shrunken cache.\n"
-                "Accelerator preprocessing is only supported on an encode-only "
-                "instance of an encode/prefill/decode deployment (an EC "
-                "producer that is not also a consumer), which runs no forward "
-                "pass and allocates no KV cache.\n"
-                'Use --mm-processor-device=cpu, or drop "device" from '
-                "--mm-processor-kwargs."
-            )
+            self._validate_shared_device_processor(supports_device_processor)
 
         logger.info_once(
             "Running the multi-modal processor on %s. Override with "
             "--mm-processor-device=cpu.",
             device_type,
         )
+
+    def _validate_shared_device_processor(
+        self, supports_device_processor: bool
+    ) -> None:
+        """Check the requirements for running the processor on the accelerator
+        of a device it shares with the language model.
+
+        Raises:
+            ValueError: If any requirement is not met.
+
+        """
+        missing = []
+        if not supports_device_processor:
+            missing.append(
+                "the model does not declare `supports_mm_device_processor`, "
+                "i.e. that its processor accepts tensors on the accelerator."
+            )
+        if self.mm_tensor_ipc != "torch_shm":
+            missing.append(
+                "--mm-tensor-ipc=torch_shm is not set: any other transport "
+                "serializes host bytes, so the output would be copied back to "
+                "host."
+            )
+        if self.mm_ipc_gpu_memory_gb <= 0:
+            missing.append(
+                "--mm-ipc-gpu-memory-gb is 0: the processor's device memory "
+                "would not be reserved out of the KV cache."
+            )
+        if not missing:
+            return
+
+        bullet_list = "\n".join(f"- {item}" for item in missing)
+        raise ValueError(
+            "Cannot run the multi-modal processor on the accelerator: this "
+            "instance also runs the language model. The processor would "
+            "share the device with the model's forward pass, so its "
+            "transform kernels contend with that compute, and because it "
+            "runs in the API-server process its allocations are outside the "
+            "memory the engine profiled for its KV cache -- risking OOM or "
+            "a silently shrunken cache. This requires all of the following, "
+            f"of which these are missing:\n{bullet_list}\n"
+            "Alternatively, use --mm-processor-device=cpu, or run the "
+            "processor on an encode-only instance of an encode/prefill/decode "
+            "deployment (an EC producer that is not also a consumer), which "
+            'runs no forward pass and allocates no KV cache, or drop "device" '
+            "from --mm-processor-kwargs."
+        )
+
+    def validate_gpu_image_decoding(self) -> None:
+        """Check that GPU image decoding is set up so that the decoded pixels
+        are consumed on the device and their memory is admitted.
+
+        Raises:
+            ValueError: If `device` is set for an image backend that cannot
+                decode on the GPU, names a non-CUDA device, or is combined
+                with a CPU processor or no frontend GPU budget.
+
+        """
+        image_kwargs = self.media_io_kwargs.get("image", {})
+        device = image_kwargs.get("device")
+        if device is None:
+            return
+
+        def invalid(reason: str, hint: str) -> ValueError:
+            return ValueError(f"Cannot decode images on {device!r}: {reason}\n{hint}")
+
+        if image_kwargs.get("image_backend") != "torchcodec":
+            raise invalid(
+                "only the 'torchcodec' image backend decodes on the GPU.",
+                'Set --media-io-kwargs \'{"image": {"image_backend": '
+                '"torchcodec", "device": "cuda"}}\'.',
+            )
+        if not self._is_cuda_device(device):
+            raise invalid(
+                "only CUDA devices are supported.",
+                'Use a CUDA device such as "cuda", or remove "device".',
+            )
+        if self.get_mm_processor_device_type() != "cuda":
+            raise invalid(
+                "the decoded pixels would have to be copied back to the "
+                "processor, which runs on the CPU.",
+                'Add --mm-processor-device=cuda, or remove "device".',
+            )
+        if self.mm_ipc_gpu_memory_gb <= 0:
+            raise invalid(
+                "the decoded images are admitted against a frontend GPU "
+                "budget, which is 0.",
+                "Set --mm-ipc-gpu-memory-gb to reserve memory for them.",
+            )
 
     def compile_factors(self) -> CompileFactors:
         """WARNING: Whenever a new field is added to this config, add it to
@@ -778,7 +870,8 @@ class MultiModalConfig:
         return merged
 
     def use_gpu_video_backend(self) -> bool:
-        """Return whether the configured video loader or codec uses the GPU."""
+        """Return whether video is decoded on the GPU: a loader or codec that
+        always uses the GPU, or torchcodec with a CUDA `device`."""
         from vllm.multimodal.video import VIDEO_LOADER_REGISTRY
 
         video_kwargs = self.media_io_kwargs.get("video", {})
@@ -786,10 +879,50 @@ class MultiModalConfig:
             video_kwargs.get("video_backend") or envs.VLLM_VIDEO_LOADER_BACKEND
         )
         codec_backend = video_kwargs.get("backend")
-        return VIDEO_LOADER_REGISTRY.backend_requires_gpu(video_loader_backend) or (
-            codec_backend is not None
-            and VIDEO_LOADER_REGISTRY.backend_requires_gpu(codec_backend)
+        return (
+            VIDEO_LOADER_REGISTRY.backend_requires_gpu(video_loader_backend)
+            or (
+                codec_backend is not None
+                and VIDEO_LOADER_REGISTRY.backend_requires_gpu(codec_backend)
+            )
+            or (
+                codec_backend == "torchcodec"
+                and self._is_cuda_device(video_kwargs.get("device"))
+            )
         )
+
+    def uses_gpu_image_decoding(self) -> bool:
+        """Return whether images are decoded on the GPU with torchcodec."""
+        image_kwargs = self.media_io_kwargs.get("image", {})
+        return image_kwargs.get(
+            "image_backend"
+        ) == "torchcodec" and self._is_cuda_device(image_kwargs.get("device"))
+
+    def uses_accelerator_processor(self) -> bool:
+        """Return whether the multi-modal processor runs on the accelerator."""
+        from vllm.platforms import current_platform
+
+        accelerator = current_platform.device_type
+        return (
+            accelerator not in ("", "cpu")
+            and self.get_mm_processor_device_type() == accelerator
+        )
+
+    def use_gpu_frontend(self) -> bool:
+        """Return whether any frontend work runs on the GPU: video or image
+        decoding, or the multi-modal processor."""
+        return (
+            self.use_gpu_video_backend()
+            or self.uses_gpu_image_decoding()
+            or self.uses_accelerator_processor()
+        )
+
+    @staticmethod
+    def _is_cuda_device(device: object) -> bool:
+        try:
+            return torch.device(device).type == "cuda"  # type: ignore[arg-type]
+        except (RuntimeError, TypeError):
+            return False
 
     def is_multimodal_pruning_enabled(self):
         return self.get_video_pruning_spec() is not None

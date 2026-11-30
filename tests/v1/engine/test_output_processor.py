@@ -23,6 +23,10 @@ from vllm.config.watermarking import WatermarkConfig
 from vllm.exceptions import RetryableRequestError, VLLMValidationError
 from vllm.logprobs import FlatLogprobs, Logprob, PromptLogprobs, SampleLogprobs
 from vllm.lora.request import LoRARequest
+from vllm.multimodal.gpu_ipc_memory import (
+    MultiModalGPUMemoryPool,
+    register_inflight_lease,
+)
 from vllm.outputs import (
     CompletionOutput,
     PoolingRequestOutput,
@@ -2158,3 +2162,129 @@ def test_weight_version_spans(output_kind: RequestOutputKind, steps, expected):
     assert final is not None and final.finished
     assert isinstance(final.outputs, list)
     assert final.outputs[0].weight_versions == [WeightVersionSpan(*s) for s in expected]
+
+
+def _pooled_request(request_id: str, external_req_id: str) -> EngineCoreRequest:
+    return EngineCoreRequest(
+        request_id=request_id,
+        external_req_id=external_req_id,
+        prompt_token_ids=[1],
+        mm_features=None,
+        sampling_params=None,
+        pooling_params=PoolingParams(task="embed"),
+        arrival_time=0,
+        lora_request=None,
+        cache_salt=None,
+        data_parallel_rank=None,
+    )
+
+
+def _hold_gpu_budget_for(external_req_id: str) -> MultiModalGPUMemoryPool:
+    """Do what `InputProcessor` does for a request whose multimodal tensors
+    stay on the GPU."""
+    pool = MultiModalGPUMemoryPool(total_bytes=100)
+    lease = pool.try_acquire(40)
+    assert lease is not None
+    register_inflight_lease(external_req_id, lease)
+    return pool
+
+
+def test_frontend_gpu_budget_released_when_request_finishes():
+    """The engine holds a request's device tensors until it finishes it; only
+    then is the frontend GPU budget they were charged to returned."""
+    pool = _hold_gpu_budget_for("req-0")
+    output_processor = OutputProcessor(tokenizer=None, collect_stats=False)
+    collector = RequestOutputCollector(RequestOutputKind.FINAL_ONLY, "req-0")
+    output_processor.add_request(
+        _pooled_request("req-0", "req-0"), prompt=None, queue=collector
+    )
+
+    assert pool.available_bytes == 60
+
+    output_processor.process_outputs(
+        [
+            EngineCoreOutput(
+                request_id="req-0",
+                new_token_ids=[],
+                finish_reason=FinishReason.STOP,
+                pooling_output=torch.tensor([1.0]),
+            )
+        ],
+        0.0,
+    )
+    assert pool.available_bytes == 100
+
+
+def _sampled_request(request_id: str, external_req_id: str, n: int):
+    request = _pooled_request(request_id, external_req_id)
+    request.pooling_params = None
+    request.sampling_params = SamplingParams(n=n)
+    return request
+
+
+def _finished(request_id: str) -> EngineCoreOutput:
+    return EngineCoreOutput(
+        request_id=request_id, new_token_ids=[], finish_reason=FinishReason.STOP
+    )
+
+
+def test_frontend_gpu_budget_waits_for_last_parallel_sample():
+    """The children of an n > 1 request share the tensors, so the budget is
+    only returned once the last of them finishes."""
+    pool = _hold_gpu_budget_for("req-0")
+    output_processor = OutputProcessor(tokenizer=None, collect_stats=False)
+    parent_request = ParentRequest(_sampled_request("req-0", "req-0", n=2))
+    child_ids = []
+    for idx in range(2):
+        child_id, child_params = parent_request.get_child_info(idx)
+        child = _sampled_request(child_id, "req-0", n=1)
+        child.sampling_params = child_params
+        collector = RequestOutputCollector(RequestOutputKind.CUMULATIVE, child_id)
+        output_processor.add_request(child, None, parent_request, idx, collector)
+        child_ids.append(child_id)
+
+    output_processor.process_outputs([_finished(child_ids[0])], 0.0)
+    assert pool.available_bytes == 60
+
+    output_processor.process_outputs([_finished(child_ids[1])], 0.0)
+    assert pool.available_bytes == 100
+
+
+def test_frontend_gpu_budget_released_on_abort():
+    pool = _hold_gpu_budget_for("req-0")
+    output_processor = OutputProcessor(tokenizer=None, collect_stats=False)
+    collector = RequestOutputCollector(RequestOutputKind.FINAL_ONLY, "req-0")
+    output_processor.add_request(
+        _pooled_request("req-0-abcd1234", "req-0"), prompt=None, queue=collector
+    )
+
+    output_processor.abort_requests(["req-0"], internal=False)
+
+    assert pool.available_bytes == 100
+
+
+def test_frontend_gpu_budget_released_on_abort_before_registration():
+    """A request aborted between rendering and registration has no state to
+    finish, so the abort has to find its budget by the external id."""
+    pool = _hold_gpu_budget_for("req-0")
+    output_processor = OutputProcessor(tokenizer=None, collect_stats=False)
+
+    output_processor.abort_requests(["req-0"], internal=False)
+
+    assert pool.available_bytes == 100
+
+
+def test_frontend_gpu_budget_released_when_engine_dies():
+    """No request can finish any more once the output handler has failed."""
+    pool = _hold_gpu_budget_for("req-0")
+    output_processor = OutputProcessor(tokenizer=None, collect_stats=False)
+    collector = RequestOutputCollector(RequestOutputKind.FINAL_ONLY, "req-0")
+    output_processor.add_request(
+        _pooled_request("req-0", "req-0"), prompt=None, queue=collector
+    )
+
+    output_processor.propagate_error(RuntimeError("engine dead"))
+
+    with pytest.raises(RuntimeError, match="engine dead"):
+        collector.get_nowait()
+    assert pool.available_bytes == 100

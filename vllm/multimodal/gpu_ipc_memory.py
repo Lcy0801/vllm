@@ -2,22 +2,38 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Admission control for frontend GPU-side multimodal work.
 
-When multimodal media is decoded on the GPU in the API-server (frontend)
-process, the decoded buffers compete for the same device memory that the
+When multimodal media is decoded or processed on the GPU in the API-server
+(frontend) process, its buffers compete for the same device memory that the
 engine reserves for weights, activations, and the KV cache. To keep the
 frontend's GPU usage within a sequestered budget (see
-`MultiModalConfig.mm_ipc_gpu_memory_gb`), decode paths acquire the number of
-bytes they need from a process-global `MultiModalGPUMemoryPool` before
+`MultiModalConfig.mm_ipc_gpu_memory_gb`), GPU-side paths acquire the number of
+bytes they need from process-global `MultiModalGPUMemoryPool`s before
 allocating on the device and release them once the device memory is freed.
 
-The pool is a simple byte-counting semaphore: `acquire` blocks until enough
-budget is free, so concurrent requests serialize rather than oversubscribe the
-GPU. It lives only in the frontend process; the engine carves the matching
-amount out of its KV-cache budget so the headroom physically exists.
+The budget is split into two pools when the processor runs on the accelerator:
+
+* The resident pool backs buffers that outlive a single stage: decoded media
+  waiting for its turn to be processed, and processor output that the engine
+  holds until the request finishes. Every in-flight request shares it.
+* The work pool backs the transient peak of one HF processor call. Processor
+  calls are serialized on a single thread, so they never overlap.
+
+Each pool is a simple byte-counting semaphore: `acquire` blocks until enough
+budget is free, so concurrent requests serialize rather than oversubscribe
+the GPU. Paths that serve a request use `try_acquire` instead and take the CPU
+path when it returns `None`, so one large request can neither stall the others
+nor fail. The pools live only in the frontend process; the engine carves the
+matching amount out of its KV-cache budget so the headroom physically exists.
 """
 
+import contextlib
 import threading
-from typing import TYPE_CHECKING
+import weakref
+from collections.abc import Mapping, Sequence
+from dataclasses import replace
+from typing import TYPE_CHECKING, TypeVar, cast
+
+import torch
 
 from vllm.logger import init_logger
 from vllm.utils.mem_constants import GiB_bytes
@@ -25,15 +41,33 @@ from vllm.utils.mem_utils import format_gib
 
 if TYPE_CHECKING:
     from vllm.config.multimodal import MultiModalConfig
+    from vllm.multimodal.inputs import MultiModalKwargsItem
 
 logger = init_logger(__name__)
+
+RESIDENT_POOL_FRACTION = 0.5
+"""Share of the frontend budget given to the resident pool when the processor
+runs on the accelerator; the work pool gets the rest."""
+
+MM_PROCESSOR_WORK_MULTIPLIER = 25
+"""Upper bound on the peak device memory of one processor call, as a multiple
+of the decoded bytes it is given. Measured on an H200 with the Qwen2.5-VL and
+Qwen3-VL processors: 14x for a single image, 23x for a request with several
+images, whose float intermediates are all alive at once."""
+
+_MMKwargs = TypeVar(
+    "_MMKwargs", bound=Mapping[str, Sequence["MultiModalKwargsItem | None"]]
+)
 
 
 class MultiModalGPUMemoryLease:
     """A handle for bytes acquired from a `MultiModalGPUMemoryPool`.
 
     Releasing is idempotent and the lease doubles as a context manager so the
-    budget is returned even if the decode raises.
+    budget is returned even if the decode raises. A lease that is simply
+    dropped also returns its bytes when it is garbage-collected, so a release
+    missed on an error path cannot drain the pool; to keep bytes reserved,
+    hold on to the lease.
     """
 
     def __init__(self, pool: "MultiModalGPUMemoryPool", lease_id: int, nbytes: int):
@@ -44,6 +78,11 @@ class MultiModalGPUMemoryLease:
     def release(self) -> None:
         self._pool._release(self)
 
+    def __del__(self) -> None:
+        # The pool may already be torn down at interpreter exit.
+        with contextlib.suppress(Exception):
+            self.release()
+
     def __enter__(self) -> "MultiModalGPUMemoryLease":
         return self
 
@@ -52,7 +91,7 @@ class MultiModalGPUMemoryLease:
 
 
 class MultiModalGPUMemoryPool:
-    """Blocking byte-counting semaphore for frontend GPU multimodal memory.
+    """Byte-counting semaphore for frontend GPU multimodal memory.
 
     Thread-safe in both directions: `acquire` (blocking) and `release` are
     typically called from the renderer's multimodal executor threads.
@@ -94,10 +133,27 @@ class MultiModalGPUMemoryPool:
         with self._cond:
             while self._available < nbytes:
                 self._cond.wait()
-            self._available -= nbytes
-            lease_id = self._next_lease_id
-            self._next_lease_id += 1
-            self._outstanding.add(lease_id)
+            return self._take(nbytes)
+
+    def try_acquire(self, nbytes: int) -> MultiModalGPUMemoryLease | None:
+        """Reserve `nbytes` without blocking, or return `None` if it is not free.
+
+        A request for more than the pool's total capacity also returns `None`,
+        so the caller can take the CPU path rather than fail.
+        """
+        if nbytes < 0:
+            raise ValueError(f"Cannot acquire negative bytes: {nbytes}")
+        with self._cond:
+            if nbytes > self._available:
+                return None
+            return self._take(nbytes)
+
+    def _take(self, nbytes: int) -> MultiModalGPUMemoryLease:
+        # Caller holds `_cond` and has checked that `nbytes` is available.
+        self._available -= nbytes
+        lease_id = self._next_lease_id
+        self._next_lease_id += 1
+        self._outstanding.add(lease_id)
         return MultiModalGPUMemoryLease(self, lease_id, nbytes)
 
     def _release(self, lease: MultiModalGPUMemoryLease) -> None:
@@ -111,28 +167,58 @@ class MultiModalGPUMemoryPool:
 
 
 _GLOBAL_POOL: MultiModalGPUMemoryPool | None = None
+_WORK_POOL: MultiModalGPUMemoryPool | None = None
+
+_inflight_leases: dict[str, list[MultiModalGPUMemoryLease]] = {}
+_inflight_lock = threading.Lock()
 
 
-def set_mm_gpu_ipc_pool(pool: MultiModalGPUMemoryPool | None) -> None:
-    """Install the process-global pool (frontend process only)."""
-    global _GLOBAL_POOL
+def set_mm_gpu_ipc_pool(
+    pool: MultiModalGPUMemoryPool | None,
+    work_pool: MultiModalGPUMemoryPool | None = None,
+) -> None:
+    """Install the process-global pools (frontend process only)."""
+    global _GLOBAL_POOL, _WORK_POOL
     _GLOBAL_POOL = pool
+    _WORK_POOL = work_pool
 
 
 def get_mm_gpu_ipc_pool() -> MultiModalGPUMemoryPool | None:
-    """Return the process-global pool, or `None` when gating is disabled."""
+    """Return the process-global resident pool, or `None` when disabled."""
     return _GLOBAL_POOL
+
+
+def get_mm_gpu_work_pool() -> MultiModalGPUMemoryPool | None:
+    """Return the process-global work pool, or `None` when there is no
+    processor running on the accelerator."""
+    return _WORK_POOL
 
 
 def maybe_init_mm_gpu_ipc_pool(
     mm_ipc_gpu_memory_gb: float,
     api_process_count: int = 1,
+    *,
+    needs_work_pool: bool = False,
 ) -> MultiModalGPUMemoryPool | None:
-    """Create and install the global pool from the configured GiB budget.
+    """Create and install the global pools from the configured GiB budget.
 
-    Returns `None` (and leaves gating disabled) when the budget is 0. When
-    multiple API-server processes share one engine, each process gets an equal
-    slice of the user-provided frontend budget.
+    Returns the resident pool (the one decode paths acquire from), or `None`
+    when the budget is 0 (which leaves gating disabled). When multiple
+    API-server processes share one engine, each process gets an equal slice of
+    the user-provided frontend budget.
+
+    Args:
+        mm_ipc_gpu_memory_gb: Total frontend budget shared by all API-server
+            processes.
+        api_process_count: Number of API-server processes sharing the budget.
+        needs_work_pool: Whether the processor runs on the accelerator, in
+            which case `RESIDENT_POOL_FRACTION` of the slice is kept for
+            resident buffers and the rest backs the processor's transient peak.
+            Otherwise the whole slice is the resident pool.
+
+    Raises:
+        ValueError: If `api_process_count` is not positive.
+
     """
     if mm_ipc_gpu_memory_gb <= 0:
         set_mm_gpu_ipc_pool(None)
@@ -140,16 +226,171 @@ def maybe_init_mm_gpu_ipc_pool(
     if api_process_count <= 0:
         raise ValueError(f"api_process_count must be positive, got {api_process_count}")
     total_bytes = int(mm_ipc_gpu_memory_gb * GiB_bytes) // api_process_count
-    pool = MultiModalGPUMemoryPool(total_bytes)
-    set_mm_gpu_ipc_pool(pool)
+    if needs_work_pool:
+        resident_bytes = max(1, int(total_bytes * RESIDENT_POOL_FRACTION))
+    else:
+        resident_bytes = total_bytes
+    work_bytes = max(1, total_bytes - resident_bytes)
+
+    pool = MultiModalGPUMemoryPool(resident_bytes)
+    work_pool = MultiModalGPUMemoryPool(work_bytes) if needs_work_pool else None
+    set_mm_gpu_ipc_pool(pool, work_pool)
     logger.info(
-        "Initialized multimodal GPU IPC memory pool with %d bytes for this API "
-        "process (%.2f GiB total budget across %d API process(es)).",
-        total_bytes,
+        "Initialized multimodal GPU IPC memory pool with %d bytes of resident "
+        "budget and %d bytes of processor work budget for this API process "
+        "(%.2f GiB total budget across %d API process(es)).",
+        resident_bytes,
+        work_bytes if needs_work_pool else 0,
         mm_ipc_gpu_memory_gb,
         api_process_count,
     )
     return pool
+
+
+def bind_lease_to_tensor(
+    lease: MultiModalGPUMemoryLease, tensor: "torch.Tensor"
+) -> None:
+    """Release `lease` once `tensor` is garbage-collected."""
+    weakref.finalize(tensor, lease.release)
+
+
+def device_bytes(nested: object) -> int:
+    """Size in bytes of the device memory held by the tensors under `nested`,
+    counting each storage once even when several tensors view it."""
+    storages: dict[int, int] = {}
+    _collect_device_storages(nested, storages)
+    return sum(storages.values())
+
+
+def _collect_device_storages(nested: object, storages: dict[int, int]) -> None:
+    if isinstance(nested, torch.Tensor):
+        if not nested.is_cpu:
+            storage = nested.untyped_storage()
+            storages[storage.data_ptr()] = storage.nbytes()
+    elif isinstance(nested, Mapping):
+        for value in nested.values():
+            _collect_device_storages(value, storages)
+    elif isinstance(nested, (list, tuple)):
+        for item in nested:
+            _collect_device_storages(item, storages)
+
+
+def move_tensors_to_host(nested: object) -> object:
+    """Copy the device tensors under `nested` to host memory, preserving the
+    nesting of mappings, lists and tuples."""
+    if isinstance(nested, torch.Tensor):
+        return nested if nested.is_cpu else nested.cpu()
+    if isinstance(nested, Mapping):
+        return {key: move_tensors_to_host(value) for key, value in nested.items()}
+    if isinstance(nested, list):
+        return [move_tensors_to_host(item) for item in nested]
+    if isinstance(nested, tuple):
+        return tuple(move_tensors_to_host(item) for item in nested)
+    return nested
+
+
+def _to_host_kwargs_item(
+    item: "MultiModalKwargsItem",
+) -> "MultiModalKwargsItem":
+    from vllm.multimodal.inputs import MultiModalKwargsItem
+
+    return MultiModalKwargsItem(
+        {
+            key: replace(elem, data=move_tensors_to_host(elem.data))
+            for key, elem in item.items()
+        }
+    )
+
+
+def lease_inflight_mm_kwargs(
+    mm_kwargs: _MMKwargs,
+) -> tuple[MultiModalGPUMemoryLease | None, _MMKwargs]:
+    """Charge the device tensors in processed multimodal data to the resident
+    pool, for as long as the engine holds on to them.
+
+    When the budget is short, the tensors are copied to host memory instead so
+    the engine uploads them. That keeps the GPU preprocessing but gives up the
+    zero-copy hand-over. The copy is made in new items so that entries of the
+    processor cache, which may share these items, are left untouched.
+
+    Returns:
+        The lease to hold until the request finishes, and the kwargs to hand to
+        the engine. The lease is `None` when there is nothing to hold: no
+        device tensors, no resident pool, or the tensors were moved to host.
+
+    """
+    pool = get_mm_gpu_ipc_pool()
+    if pool is None:
+        return None, mm_kwargs
+
+    elems = [
+        elem
+        for items in mm_kwargs.values()
+        if items
+        for item in items
+        if item is not None
+        for elem in item.values()
+    ]
+    nbytes = sum(device_bytes(elem.data) for elem in elems)
+    if nbytes == 0:
+        return None, mm_kwargs
+
+    lease = pool.try_acquire(nbytes)
+    if lease is not None:
+        return lease, mm_kwargs
+
+    note_mm_gpu_fallback(
+        "in-flight",
+        f"needs {nbytes} bytes to keep the processed media on the GPU, "
+        f"{pool.available_bytes} of {pool.total_bytes} free",
+    )
+    host_kwargs = {
+        modality: [
+            None if item is None else _to_host_kwargs_item(item) for item in items
+        ]
+        for modality, items in mm_kwargs.items()
+    }
+    return None, cast("_MMKwargs", host_kwargs)
+
+
+def register_inflight_lease(request_id: str, lease: MultiModalGPUMemoryLease) -> None:
+    """Hold `lease` until the engine finishes `request_id`.
+
+    Streaming-input requests register one lease per chunk.
+    """
+    with _inflight_lock:
+        _inflight_leases.setdefault(request_id, []).append(lease)
+
+
+def release_inflight_leases(request_id: str) -> None:
+    """Release every lease held for `request_id`; a no-op if there is none."""
+    if not _inflight_leases:
+        return
+    with _inflight_lock:
+        leases = _inflight_leases.pop(request_id, None)
+    for lease in leases or ():
+        lease.release()
+
+
+def release_all_inflight_leases() -> None:
+    """Release every held lease, for when the engine can no longer finish them."""
+    with _inflight_lock:
+        pending = [lease for leases in _inflight_leases.values() for lease in leases]
+        _inflight_leases.clear()
+    for lease in pending:
+        lease.release()
+
+
+def note_mm_gpu_fallback(stage: str, detail: str) -> None:
+    """Report that `stage` of a request took the CPU path because the frontend
+    GPU budget was short. This only affects performance."""
+    logger.debug("Multimodal %s used the CPU path: %s", stage, detail)
+    logger.warning_once(
+        "Multimodal %s used the CPU path because the frontend GPU budget "
+        "(--mm-ipc-gpu-memory-gb) could not cover it. This only affects "
+        "performance; raise the budget if it happens often.",
+        stage,
+    )
 
 
 def reserve_mm_ipc_gpu_memory(
@@ -164,11 +405,12 @@ def reserve_mm_ipc_gpu_memory(
     * The total `mm_ipc_gpu_memory_gb` budget for transient decoded-frame
       buffers. This budget is divided among API processes, so it is not
       multiplied by `api_process_count`.
-    * For GPU video backends, a fixed upper bound for each API process's
-      retained decoder surfaces and CUDA context. The PyNvVideoCodec surface
-      reservation scales with its configured `hw_decoders` value, and the
-      entire decoder reservation scales with `api_process_count` because
-      these resources are not shared between processes.
+    * For GPU frontend work (decoding or the processor on the GPU), a fixed
+      upper bound for each API process's CUDA context and retained decoder
+      surfaces. The PyNvVideoCodec surface reservation scales with its
+      configured `hw_decoders` value, and the entire decoder reservation scales
+      with `api_process_count` because these resources are not shared between
+      processes.
 
     Args:
         available_kv_cache_memory_bytes: KV-cache capacity before reserving
@@ -233,7 +475,7 @@ def reserve_mm_ipc_gpu_memory(
     )
     decoder_reserved_bytes = (
         num_api_servers * per_server_decoder_bytes
-        if mm_config.use_gpu_video_backend()
+        if mm_config.use_gpu_frontend()
         else 0
     )
     reserved_bytes = raw_frame_reserved_bytes + decoder_reserved_bytes

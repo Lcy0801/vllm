@@ -47,7 +47,7 @@ class VideoMediaIO(MediaIO[MediaWithBytes[tuple[DecodedFrames, dict[str, Any]]]]
     Use --media-io-kwargs '{"video": {"backend": "torchcodec",
     "device": "cuda"}}' to decode with NVDEC and keep frames on the GPU,
     which pairs with a device-side multi-modal processor
-    (--mm-processor-device, EPD encode-only instances).
+    (--mm-processor-device).
     """
 
     @classmethod

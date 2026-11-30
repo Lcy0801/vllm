@@ -1064,6 +1064,101 @@ vllm serve Qwen/Qwen3-VL-30B-A3B-Instruct \
   --media-io-kwargs '{"video": {"backend": "deepstream", "pool_size": 12}}'
 ```
 
+#### GPU-side Multimodal Preprocessing
+
+Decoding media and running the HF preprocessor are CPU-bound steps of the
+request path. On NVIDIA GPUs, vLLM can run them in the API server process on
+the GPU instead: JPEGs are decoded with nvJPEG, videos with NVDEC, the
+processor operates on the decoded pixels without a copy to the host, and its
+output is handed to the engine process by CUDA IPC. This lowers the time to
+first token for image and video requests, most of all for large images and
+long videos.
+
+```bash
+vllm serve Qwen/Qwen2.5-VL-7B-Instruct \
+  --mm-processor-device cuda \
+  --mm-tensor-ipc torch_shm \
+  --mm-ipc-gpu-memory-gb 8 \
+  --media-io-kwargs '{"image": {"image_backend": "torchcodec", "device": "cuda"}, "video": {"backend": "torchcodec", "device": "cuda"}}'
+```
+
+This requires:
+
+- A model whose processor accepts tensors on the GPU, and which opts in to
+  running there on an instance that also runs the language model:
+  Qwen2-VL, Qwen2.5-VL and Qwen3-VL.
+- `--mm-tensor-ipc torch_shm`, the only transport that carries device tensors
+  without copying them back to host.
+- `--mm-ipc-gpu-memory-gb` greater than 0. The API server process allocates on
+  the same GPU as the engine, so its memory has to be reserved.
+- `libnvcuvid.so.1`, part of the NVIDIA video driver, for the nvJPEG hardware
+  backend. A container that only mounts the compute and utility driver
+  libraries lacks it; vLLM then logs a warning and decodes images on the CPU.
+
+The image and video `device` options are optional. Without them, only the
+preprocessor runs on the GPU and decoded media is uploaded by the processor.
+
+**Memory.** `--gpu-memory-utilization` times the device memory is divided
+between the model weights, the engine's own activation peak, CUDA graphs, the
+frontend reservation and the KV cache. The frontend reservation is the
+`--mm-ipc-gpu-memory-gb` budget plus, per API server process, a fixed 1.8 GiB
+for its CUDA context and 128 MiB for decoder surfaces. Whatever remains goes
+to the KV cache, so a larger budget means a smaller cache. The reservation is
+made once at startup; the KV cache is never released at runtime to make room
+for the frontend.
+
+**Budget.** The budget is not split per request. Each API server process keeps
+two byte counters, and every request acquires from them as it goes, releasing
+when it is done:
+
+| Step | Charged against | Amount | Released |
+| --- | --- | --- | --- |
+| Decoding a media item | resident pool | decoded size (`width x height x 3` per frame) | when the decoded item is freed |
+| Preprocessor call | work pool | 25x the decoded size of all media in the call | when the call returns |
+| Processed output handed to the engine | resident pool | size of the output tensors | when the engine finishes the request |
+
+When the processor runs on the GPU, the resident pool and the work pool each
+get half of the budget. To size the budget: the resident pool must hold the
+decoded size of each in-flight multimodal request, and the work pool must
+hold 25x the decoded size of the largest request. The 25x is an upper bound
+measured on H200 for the Qwen2.5-VL and Qwen3-VL processors: one image peaks
+at 14x its decoded size, and a request with several images at 23x. For
+example, with a budget of 8 GiB, roughly 650 requests carrying one 1080p image
+can be in flight on the GPU, and a request can carry up to about 25 1080p
+frames.
+
+**Fallbacks.** No request waits for budget or fails because of it. A step
+that does not fit runs on the CPU instead: the media item is decoded on the
+CPU, the preprocessor call is made with host tensors, or the processed output
+is copied to host memory for the engine to upload. Each fallback is logged,
+so frequent fallbacks are a sign to raise the budget. The preprocessor cache
+is disabled in this mode, because its entries would be device tensors outside
+the budget.
+
+**Outputs.** Pixels decoded by nvJPEG or NVDEC differ slightly from what
+libjpeg and FFmpeg produce, and the preprocessor's resize differs slightly
+between the GPU and the CPU. The model still describes the image the same
+way, but the generated tokens are not identical to those of the CPU pipeline.
+With Qwen2.5-VL-3B and 1080p JPEGs, greedy continuations of an open-ended
+prompt diverged after about a dozen tokens in every request of a 34-request
+sample, and the logprob of the runner-up first token moved by up to 0.7.
+Where outputs must reproduce the CPU pipeline token for token, leave decoding
+on the CPU: running only the preprocessor on the GPU keeps the pixels and only
+reorders near ties.
+
+GPU JPEG decoding is serialized within each API server process. nvJPEG decodes
+concurrent requests for images of different sizes up to 30x more slowly than
+Pillow does; one at a time, each takes a few milliseconds.
+
+!!! warning
+    The preprocessor shares the GPU with the engine's forward pass. While the
+    GPU is saturated with large prefill batches, decoding and preprocessing on
+    it slow those batches down, which can offset the gain in time to first
+    token. This mode is most beneficial when the GPU has compute to spare or
+    when the CPU is the bottleneck. As with the PyNvVideoCodec backend,
+    [CUDA Multi-Process Service (MPS)](https://docs.nvidia.com/deploy/mps/quick-start.html)
+    removes most of the interference between the two processes.
+
 #### Pre-extracted Frame Sequences with `media_io_kwargs`
 
 When you extract video frames on the client side and send them as `video/jpeg` (base64-concatenated JPEG frames), you can preserve the original video metadata by using `media_io_kwargs` in your request. This enables more accurate video understanding by preserving temporal information that would otherwise be lost during client-side frame extraction.
@@ -1174,6 +1269,14 @@ Images with transparency, CMYK or 16-bit images, animated images and
     Pillow when it is unavailable. Some processors only accept PIL images
     (e.g. InternVL, DeepSeek-VL2, DeepSeek-OCR, Step3-VL and Kimi-VL) and do
     not support this backend yet.
+
+With `"device": "cuda"`, the `torchcodec` backend decodes JPEGs with nvJPEG
+and leaves the pixels on the GPU. This requires the multi-modal processor to
+run on the GPU as well; see
+[GPU-side Multimodal Preprocessing](#gpu-side-multimodal-preprocessing).
+Without the NVIDIA video driver library `libnvcuvid.so.1` in the container,
+the nvJPEG hardware backend is unavailable and vLLM keeps decoding on the
+CPU, with a warning.
 
 ### Audio Inputs
 

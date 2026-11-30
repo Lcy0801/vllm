@@ -248,6 +248,14 @@ class SupportsMultiModal(SupportsMultiModalEmbeddings, Protocol):
     `multimodal_config.mm_device_do_normalize`.
     """
 
+    supports_mm_device_processor: ClassVar[bool] = False
+    """
+    A flag that indicates whether this model's multi-modal processor accepts
+    tensors on the accelerator, so that it can run there (with
+    `--mm-processor-device cuda`) on an instance that also runs the language
+    model.
+    """
+
     supports_tower_connector_lora: ClassVar[bool] = False
     """
     A flag that indicates whether this model supports

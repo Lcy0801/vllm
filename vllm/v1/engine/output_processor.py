@@ -12,6 +12,10 @@ import numpy as np
 import torch
 
 from vllm.lora.request import LoRARequest
+from vllm.multimodal.gpu_ipc_memory import (
+    release_all_inflight_leases,
+    release_inflight_leases,
+)
 from vllm.outputs import (
     STREAM_FINISHED,
     CompletionOutput,
@@ -628,6 +632,9 @@ class OutputProcessor:
 
     def propagate_error(self, e: Exception):
         """Propagate error to all generate() tasks."""
+        # No request can finish any more, so the frontend GPU memory held for
+        # those in flight has to be released here.
+        release_all_inflight_leases()
         for _, state in self.request_states.items():
             assert state.queue is not None
             state.queue.put(e)
@@ -660,9 +667,14 @@ class OutputProcessor:
                     internal_ids.remove(request_id)
                     if not internal_ids:
                         del self.external_req_ids[external_req_id]
-            elif internal_ids := self.external_req_ids.pop(request_id, []):
-                # External ID - abort all requests in the external->internal mapping
-                internal_req_ids.extend(internal_ids)
+                        release_inflight_leases(external_req_id)
+                    if req_state.parent_req is None:
+                        release_inflight_leases(request_id)
+            else:
+                release_inflight_leases(request_id)
+                if internal_ids := self.external_req_ids.pop(request_id, []):
+                    # External ID - abort all requests in the external->internal mapping
+                    internal_req_ids.extend(internal_ids)
 
         request_ids_to_abort = []
         for request_id in internal_req_ids:
@@ -950,6 +962,11 @@ class OutputProcessor:
         internal_ids.remove(req_id)
         if not internal_ids:
             del self.external_req_ids[req_state.external_req_id]
+            # Last of a parallel-sampled family: no engine request refers to
+            # this request's multimodal tensors any more.
+            release_inflight_leases(req_state.external_req_id)
+        if req_state.parent_req is None:
+            release_inflight_leases(req_id)
 
         # Remove parent request if applicable.
         parent_req = req_state.parent_req

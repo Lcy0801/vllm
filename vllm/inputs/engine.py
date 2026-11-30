@@ -12,6 +12,7 @@ from vllm.exceptions import VLLMValidationError
 if TYPE_CHECKING:
     import torch
 
+    from vllm.multimodal.gpu_ipc_memory import MultiModalGPUMemoryLease
     from vllm.multimodal.inputs import MultiModalKwargsOptionalItems, PlaceholderRange
 
 
@@ -163,6 +164,12 @@ class MultiModalInput(_InputOptions):
 
     mm_metadata_only: NotRequired[dict[str, set[int]]]
     """Per-modality item indices that carry layout metadata but no encoder input."""
+
+    mm_gpu_lease: NotRequired["MultiModalGPUMemoryLease"]
+    """Internal to the frontend: the lease on frontend GPU memory held by the
+    device tensors in `mm_kwargs` for as long as the engine keeps the request
+    in flight. `InputProcessor` moves it to the request's registry entry.
+    """
 
 
 def mm_input(

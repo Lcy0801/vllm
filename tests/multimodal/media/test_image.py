@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import gc
 import inspect
 import struct
 import zlib
 from io import BytesIO
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import pybase64 as base64
@@ -14,6 +16,11 @@ from PIL import Image, features
 from PIL.BlpImagePlugin import BLPFormatError
 
 from vllm.multimodal import image as image_utils
+from vllm.multimodal.gpu_ipc_memory import (
+    MultiModalGPUMemoryPool,
+    get_mm_gpu_ipc_pool,
+    set_mm_gpu_ipc_pool,
+)
 from vllm.multimodal.hasher import MultiModalHasher
 from vllm.multimodal.image import ALLOWED_IMAGE_FORMATS, open_image
 from vllm.multimodal.media import ImageMediaIO, MediaConnector, MediaDecodedBudget
@@ -718,3 +725,127 @@ def test_torchcodec_backend_jpeg_frame_list_video():
     actual = load(ImageMediaIO(image_backend="torchcodec"))
     assert actual.shape == (2, 32, 48, 3)
     np.testing.assert_array_equal(actual, expected)
+
+
+def _resident_pool() -> MultiModalGPUMemoryPool:
+    pool = get_mm_gpu_ipc_pool()
+    assert pool is not None
+    return pool
+
+
+def _gpu_image_io(monkeypatch, *, budget_bytes: int, decode) -> ImageMediaIO:
+    """A torchcodec image IO decoding on the GPU through `decode`, admitted
+    against a resident pool of `budget_bytes`."""
+    monkeypatch.setattr(
+        "vllm.multimodal.media.image.gpu_image_decoding_available", lambda: True
+    )
+    monkeypatch.setattr(image_utils, "torchcodec_decode_jpeg", decode)
+    set_mm_gpu_ipc_pool(MultiModalGPUMemoryPool(total_bytes=budget_bytes))
+    return ImageMediaIO(
+        image_backend="torchcodec", device="cuda", decoded_budget=MediaDecodedBudget()
+    )
+
+
+def test_gpu_decode_is_charged_to_the_gpu_budget_not_the_hosts(monkeypatch):
+    """A JPEG decoded on the GPU lives in GPU memory, so it is admitted against
+    the frontend budget and leaves the host budget alone."""
+    # w=10, h=8: 240 bytes
+    decoded = [torch.zeros(3, 8, 10, dtype=torch.uint8)]
+    devices = []
+
+    def decode(data, *, mode, device):
+        devices.append(device)
+        return decoded[0]
+
+    image_io = _gpu_image_io(monkeypatch, budget_bytes=1000, decode=decode)
+    try:
+        result = image_io.load_bytes(_encode(Image.new("RGB", (10, 8)), "JPEG"))
+
+        assert devices == ["cuda"]
+        assert result.media is decoded[0]
+        assert _resident_pool().available_bytes == 1000 - 240
+        assert image_io.decoded_budget.used == 0  # type: ignore[union-attr]
+
+        # The budget is returned once the decoded image is gone.
+        del result
+        decoded.clear()
+        gc.collect()
+        assert _resident_pool().available_bytes == 1000
+    finally:
+        set_mm_gpu_ipc_pool(None)
+
+
+def test_gpu_decode_falls_back_to_host_when_budget_is_short(monkeypatch):
+    """A short GPU budget costs the GPU decode, not the request."""
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("must not decode on the GPU without budget")
+
+    image_io = _gpu_image_io(monkeypatch, budget_bytes=100, decode=unexpected)
+    try:
+        result = image_io.load_bytes(_encode(Image.new("RGB", (10, 8)), "JPEG"))
+
+        assert _resident_pool().available_bytes == 100
+        assert isinstance(result.media, torch.Tensor)
+        assert result.media.is_cpu
+        assert image_io.decoded_budget is not None
+        assert image_io.decoded_budget.used == 10 * 8 * 4
+    finally:
+        set_mm_gpu_ipc_pool(None)
+
+
+def test_gpu_decode_falls_back_to_pillow_when_torchcodec_fails(monkeypatch):
+    """NvJPEG fails intermittently on valid input: one retry, then the CPU
+    path, and the budget taken for the attempt is returned."""
+    calls = []
+
+    def decode(data, *, mode, device):
+        calls.append(device)
+        raise RuntimeError("Failed to decode batch: 5")
+
+    data = _encode(_noisy_rgb_image(), "JPEG")
+    image_io = _gpu_image_io(monkeypatch, budget_bytes=1 << 20, decode=decode)
+    try:
+        with patch.object(
+            image_utils, "torchcodec_decode_image", side_effect=RuntimeError
+        ):
+            result = image_io.load_bytes(data)
+
+        assert calls == ["cuda", "cuda"]
+        assert isinstance(result.media, Image.Image)
+        assert _resident_pool().available_bytes == 1 << 20
+    finally:
+        set_mm_gpu_ipc_pool(None)
+
+
+@pytest.mark.parametrize("backend", ["pil", "torchcodec"])
+def test_decode_device_is_cuda_only(backend):
+    assert ImageMediaIO(image_backend="torchcodec", device="cuda").device == "cuda"
+    assert ImageMediaIO(image_backend="torchcodec", device="cpu").device is None
+    # Another backend decodes on the host whatever the device says.
+    assert ImageMediaIO(image_backend="pil", device="cuda").device is None
+
+
+def test_request_level_image_device_is_ignored():
+    """The decode device fixes where the rest of the pipeline runs and is
+    reserved for at startup, so a request cannot switch it."""
+    assert ImageMediaIO.merge_kwargs({"device": "cuda"}, {"device": "cpu"}) == {
+        "device": "cuda"
+    }
+    assert ImageMediaIO.merge_kwargs({}, {"device": "cuda"}) == {}
+
+
+def test_gpu_jpeg_decodes_take_turns(monkeypatch):
+    """Concurrent nvJPEG decodes of differently sized images thrash the
+    hardware decoder (measured 30x slower than Pillow on an H200), so they are
+    serialized."""
+    lock_state_while_decoding = []
+
+    def decode(data, *, mode, device):
+        lock_state_while_decoding.append(image_utils._NVJPEG_LOCK.locked())
+        return torch.zeros(3, 8, 10, dtype=torch.uint8)
+
+    monkeypatch.setattr(image_utils, "torchcodec_decode_jpeg", decode)
+
+    assert image_utils.decode_image_torchcodec(b"x", device="cuda") is not None
+    assert lock_state_while_decoding == [True]

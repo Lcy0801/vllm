@@ -1,18 +1,33 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import gc
 import threading
 import time
+from unittest.mock import patch
 
 import pytest
+import torch
 
 from vllm.config.multimodal import MultiModalConfig
+from vllm.multimodal import gpu_ipc_memory
 from vllm.multimodal.gpu_ipc_memory import (
     MultiModalGPUMemoryPool,
     get_mm_gpu_ipc_pool,
+    get_mm_gpu_work_pool,
+    lease_inflight_mm_kwargs,
     maybe_init_mm_gpu_ipc_pool,
+    register_inflight_lease,
+    release_all_inflight_leases,
+    release_inflight_leases,
     reserve_mm_ipc_gpu_memory,
     set_mm_gpu_ipc_pool,
+)
+from vllm.multimodal.inputs import (
+    MultiModalFieldElem,
+    MultiModalKwargsItem,
+    MultiModalKwargsItems,
+    MultiModalSharedField,
 )
 from vllm.multimodal.video_decoders import PYNVVIDEOCODEC_VIDEO_BACKEND
 from vllm.multimodal.video_decoders.pynvvideocodec import (
@@ -281,3 +296,195 @@ def test_reserve_mm_ipc_gpu_memory_scales_for_configured_decoder_dimensions(
         get_pynvvideocodec_decoder_gpu_memory_bytes(max_width, max_height)
         > PYNVVIDEOCODEC_DECODER_GPU_MEMORY_BYTES
     )
+
+
+def test_try_acquire_returns_none_instead_of_waiting_or_raising():
+    """A request that does not fit takes the CPU path right away rather than
+    stalling behind others or failing."""
+    pool = MultiModalGPUMemoryPool(total_bytes=100)
+
+    held = pool.try_acquire(80)
+    assert held is not None
+    assert pool.try_acquire(30) is None  # not enough free
+    assert pool.try_acquire(101) is None  # exceeds the whole pool
+    assert pool.available_bytes == 20
+
+    rest = pool.try_acquire(20)
+    assert rest is not None
+    assert pool.available_bytes == 0
+
+
+def test_dropped_lease_returns_its_bytes():
+    """A release missed on an error path must not drain the pool."""
+    pool = MultiModalGPUMemoryPool(total_bytes=100)
+
+    lease = pool.try_acquire(40)
+    assert pool.available_bytes == 60
+    del lease
+
+    gc.collect()
+    assert pool.available_bytes == 100
+
+
+def test_work_pool_is_only_split_off_when_the_processor_needs_it():
+    """With a processor on the accelerator, half the budget backs its transient
+    peak; otherwise decode paths keep the whole budget, as before."""
+    try:
+        pool = maybe_init_mm_gpu_ipc_pool(2, needs_work_pool=True)
+        assert pool is not None
+        assert pool.total_bytes == GiB_bytes
+        work_pool = get_mm_gpu_work_pool()
+        assert work_pool is not None
+        assert work_pool.total_bytes == GiB_bytes
+
+        set_mm_gpu_ipc_pool(None)
+        pool = maybe_init_mm_gpu_ipc_pool(2)
+        assert pool is not None
+        assert pool.total_bytes == 2 * GiB_bytes
+        assert get_mm_gpu_work_pool() is None
+    finally:
+        set_mm_gpu_ipc_pool(None)
+
+
+class _FakeLease:
+    def __init__(self) -> None:
+        self.releases = 0
+
+    def release(self) -> None:
+        self.releases += 1
+
+
+def test_inflight_leases_are_released_with_their_request():
+    first, second, other = _FakeLease(), _FakeLease(), _FakeLease()
+    # Streaming-input requests hold one lease per chunk.
+    register_inflight_lease("req", first)
+    register_inflight_lease("req", second)
+    register_inflight_lease("other", other)
+
+    release_inflight_leases("req")
+    assert (first.releases, second.releases, other.releases) == (1, 1, 0)
+
+    release_inflight_leases("req")
+    assert (first.releases, second.releases) == (1, 1)
+
+    release_all_inflight_leases()
+    assert other.releases == 1
+
+
+def test_inflight_leases_survive_engine_death_until_released():
+    lease = _FakeLease()
+    register_inflight_lease("req", lease)
+
+    release_inflight_leases("unrelated")
+
+    assert lease.releases == 0
+
+
+def _image_kwargs(value: torch.Tensor) -> MultiModalKwargsItems[MultiModalKwargsItem]:
+    return MultiModalKwargsItems(
+        {
+            "image": [
+                MultiModalKwargsItem(
+                    {
+                        "pixel_values": MultiModalFieldElem(
+                            data=value, field=MultiModalSharedField(batch_size=1)
+                        )
+                    }
+                )
+            ]
+        }
+    )
+
+
+def test_inflight_tensors_are_charged_to_the_resident_pool(monkeypatch):
+    """The engine holds on to processed device tensors until the request
+    finishes, so they wait for budget like anything else that stays resident."""
+    pool = MultiModalGPUMemoryPool(total_bytes=100)
+    set_mm_gpu_ipc_pool(pool)
+    # Stands in for a device tensor, which needs a GPU.
+    monkeypatch.setattr(gpu_ipc_memory, "device_bytes", lambda nested: 50)
+    kwargs = _image_kwargs(torch.zeros(4, dtype=torch.uint8))
+
+    lease, charged = lease_inflight_mm_kwargs(kwargs)
+
+    assert lease is not None
+    assert charged is kwargs
+    assert pool.available_bytes == 50
+    lease.release()
+    assert pool.available_bytes == 100
+    set_mm_gpu_ipc_pool(None)
+
+
+def test_inflight_tensors_move_to_host_when_the_budget_is_short(monkeypatch):
+    """A short budget costs the zero-copy hand-over, not the request."""
+    pool = MultiModalGPUMemoryPool(total_bytes=30)
+    set_mm_gpu_ipc_pool(pool)
+    monkeypatch.setattr(gpu_ipc_memory, "device_bytes", lambda nested: 50)
+    kwargs = _image_kwargs(torch.arange(4, dtype=torch.uint8))
+
+    lease, host_kwargs = lease_inflight_mm_kwargs(kwargs)
+
+    assert lease is None
+    assert pool.available_bytes == 30
+    # New items: the processor cache may still hold on to the originals.
+    assert host_kwargs is not kwargs
+    (host_item,) = host_kwargs["image"]
+    assert host_item is not None
+    assert host_item is not kwargs["image"][0]
+    assert torch.equal(
+        host_item["pixel_values"].data,
+        kwargs["image"][0]["pixel_values"].data,
+    )
+    set_mm_gpu_ipc_pool(None)
+
+
+def test_host_only_output_needs_no_inflight_budget():
+    kwargs = _image_kwargs(torch.zeros(4, dtype=torch.uint8))
+
+    assert lease_inflight_mm_kwargs(kwargs) == (None, kwargs)
+
+
+@pytest.mark.parametrize(
+    ("media_io_kwargs", "processor_device"),
+    [
+        ({"video": {"backend": "torchcodec", "device": "cuda"}}, None),
+        ({"image": {"image_backend": "torchcodec", "device": "cuda"}}, None),
+        ({}, "cuda"),
+    ],
+)
+def test_reserve_mm_ipc_gpu_memory_covers_every_gpu_frontend_work(
+    monkeypatch: pytest.MonkeyPatch,
+    media_io_kwargs: dict,
+    processor_device: str | None,
+):
+    """Each of these creates a CUDA context in every API-server process."""
+    monkeypatch.setenv("VLLM_VIDEO_LOADER_BACKEND", "opencv")
+    mm_config = MultiModalConfig(
+        media_io_kwargs=media_io_kwargs,
+        mm_processor_kwargs=(
+            {} if processor_device is None else {"device": processor_device}
+        ),
+    )
+    context_bytes = (
+        PYNVVIDEOCODEC_DECODER_GPU_MEMORY_BYTES + PYNVVIDEOCODEC_CUDA_CONTEXT_BYTES
+    )
+
+    available_bytes = 4 * GiB_bytes
+
+    with patch("vllm.platforms.current_platform.device_type", "cuda"):
+        assert reserve_mm_ipc_gpu_memory(available_bytes, mm_config) == (
+            available_bytes - context_bytes
+        )
+
+
+def test_reserve_mm_ipc_gpu_memory_ignores_host_frontend(monkeypatch):
+    monkeypatch.setenv("VLLM_VIDEO_LOADER_BACKEND", "opencv")
+    mm_config = MultiModalConfig(
+        media_io_kwargs={
+            "video": {"backend": "torchcodec", "device": "cpu"},
+            "image": {"image_backend": "torchcodec"},
+        },
+        mm_processor_kwargs={"device": "cpu"},
+    )
+
+    assert reserve_mm_ipc_gpu_memory(GiB_bytes, mm_config) == GiB_bytes

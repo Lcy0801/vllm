@@ -19,6 +19,7 @@ from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
 from vllm.multimodal.encoder_budget import MultiModalBudget
+from vllm.multimodal.gpu_ipc_memory import register_inflight_lease
 from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.multimodal.utils import argsort_mm_positions
 from vllm.platforms import current_platform
@@ -452,6 +453,9 @@ class InputProcessor:
             )
 
         encoder_input, decoder_input = split_enc_dec_input(engine_input)
+        # The frontend GPU memory held by this request's multimodal tensors is
+        # keyed by request id from here on, until the engine finishes it.
+        gpu_lease = engine_input.pop("mm_gpu_lease", None)  # type: ignore[typeddict-item]
         try:
             current_platform.validate_request(engine_input, params)
             self._validate_model_inputs(encoder_input, decoder_input)
@@ -467,7 +471,11 @@ class InputProcessor:
                     for mm_hash in mm_hashes
                 ]
             )
+            if gpu_lease is not None:
+                gpu_lease.release()
             raise
+        if gpu_lease is not None:
+            register_inflight_lease(request_id, gpu_lease)
 
         # Mypy can be conservative for TypedDict unions; normalize access.
         if decoder_input["type"] == "embeds":

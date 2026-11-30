@@ -6,6 +6,7 @@ image, embedding, and video support for different VLMs in vLLM.
 
 import math
 from collections import defaultdict
+from functools import partial
 from pathlib import PosixPath
 
 import pytest
@@ -29,6 +30,7 @@ from ....conftest import (
     VllmRunner,
 )
 from ....utils import create_new_process_for_each_test, large_gpu_mark, multi_gpu_marks
+from ...utils import check_logprobs_close
 from .vlm_utils import custom_inputs, model_utils, runners
 from .vlm_utils.case_filtering import get_parametrized_options
 from .vlm_utils.types import (
@@ -1434,4 +1436,67 @@ def test_custom_inputs_models_heavy(
         test_case=test_case,
         hf_runner=hf_runner,
         vllm_runner=vllm_runner,
+    )
+
+
+# Models whose processor declares `supports_mm_device_processor`: the
+# processor runs on the GPU of the same device. Images are still decoded on
+# the CPU: nvJPEG yields slightly different pixels than libjpeg, which moves
+# the logprobs by more than a token-wise comparison can absorb. The decoder
+# itself is checked at the pixel level in tests/multimodal/test_gpu_decode.py.
+_GPU_FRONTEND_MODEL_TYPES = ("qwen2_vl", "qwen2_5_vl", "qwen3_vl")
+_GPU_FRONTEND_RUNNER_KWARGS = {
+    "mm_processor_device": "cuda",
+    "mm_tensor_ipc": "torch_shm",
+    "mm_ipc_gpu_memory_gb": 8,
+}
+
+
+def _gpu_frontend_test_info(model_type: str) -> VLMTestInfo:
+    test_info = VLM_TEST_SETTINGS[model_type]
+    return test_info._replace(
+        vllm_runner_kwargs={
+            **(test_info.vllm_runner_kwargs or {}),
+            **_GPU_FRONTEND_RUNNER_KWARGS,
+        },
+        # The GPU resize differs from the CPU one by about a thousandth per
+        # pixel, which reorders the tail of the top-k more than bf16 drift
+        # does. Measured on an H200 against the CPU pipeline, the widest gap
+        # was 0.44 for Qwen2.5-VL and 0.61 for Qwen3-VL.
+        comparator=partial(check_logprobs_close, near_tie_tol=0.75),
+    )
+
+
+def _get_gpu_frontend_options():
+    settings = {
+        model_type: _gpu_frontend_test_info(model_type)
+        for model_type in _GPU_FRONTEND_MODEL_TYPES
+    }
+    return get_parametrized_options(
+        settings,
+        test_type=VLMTestType.IMAGE,
+        create_new_process_for_each_test=False,
+    )
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+@pytest.mark.parametrize("model_type,test_case", _get_gpu_frontend_options())
+@create_new_process_for_each_test("spawn")
+def test_single_image_models_gpu_frontend(
+    tmp_path: PosixPath,
+    model_type: str,
+    test_case: ExpandableVLMTestArgs,
+    hf_runner: type[HfRunner],
+    vllm_runner: type[VllmRunner],
+    image_assets: ImageTestAssets,
+):
+    """Images preprocessed on the GPU of an instance that also runs the
+    language model give the same outputs as the CPU pipeline."""
+    runners.run_single_image_test(
+        tmp_path=tmp_path,
+        model_test_info=_gpu_frontend_test_info(model_type),
+        test_case=test_case,
+        hf_runner=hf_runner,
+        vllm_runner=vllm_runner,
+        image_assets=image_assets,
     )

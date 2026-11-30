@@ -32,6 +32,14 @@ def _get_cache_type(
     if mm_config.mm_processor_cache_gb <= 0:
         return None
 
+    ec_config = vllm_config.ec_transfer_config
+    if mm_config.uses_accelerator_processor() and (
+        ec_config is None or not ec_config.is_encode_only
+    ):
+        # Entries would be device tensors held for as long as they stay
+        # cached, outside the frontend GPU memory budget.
+        return None
+
     # Check if IPC caching is supported.
     parallel_config = vllm_config.parallel_config
     is_ipc_supported = parallel_config._api_process_count == 1 and (

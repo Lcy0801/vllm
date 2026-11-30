@@ -20,10 +20,16 @@ from vllm.utils.sparse_utils import (
     safe_to_dense,
 )
 
+from ..gpu_ipc_memory import (
+    bind_lease_to_tensor,
+    get_mm_gpu_ipc_pool,
+    note_mm_gpu_fallback,
+)
 from ..image import (
     can_decode_with_torchcodec,
     convert_image_mode,
     decode_image_torchcodec,
+    gpu_image_decoding_available,
     normalize_image,
     open_image,
 )
@@ -42,7 +48,28 @@ class ImageMediaIO(MediaIO[Image.Image | torch.Tensor]):
     """Configuration values can be user-provided either by --media-io-kwargs or
     by the runtime API field "media_io_kwargs". Ensure proper validation and
     error handling.
+
+    Use --media-io-kwargs '{"image": {"image_backend": "torchcodec",
+    "device": "cuda"}}' to decode JPEGs with nvJPEG and keep the pixels on the
+    GPU, which pairs with a device-side multi-modal processor
+    (--mm-processor-device).
     """
+
+    @classmethod
+    def merge_kwargs(
+        cls,
+        default_kwargs: dict[str, Any] | None,
+        runtime_kwargs: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        if runtime_kwargs and "device" in runtime_kwargs:
+            # The decode device decides where the decoded pixels (and thus the
+            # processor pipeline) live, and GPU memory is reserved at startup;
+            # startup-only.
+            logger.warning_once(
+                "Ignoring request-level image device; set it in --media-io-kwargs."
+            )
+            runtime_kwargs = {k: v for k, v in runtime_kwargs.items() if k != "device"}
+        return super().merge_kwargs(default_kwargs, runtime_kwargs)
 
     def __init__(
         self,
@@ -73,6 +100,17 @@ class ImageMediaIO(MediaIO[Image.Image | torch.Tensor]):
             )
             backend = "pil"
         self.image_backend = backend
+
+        # CUDA device to decode JPEGs on with nvJPEG; only meaningful for the
+        # torchcodec backend. Other backends and formats decode on the host.
+        device = kwargs.pop("device", None)
+        self.device = (
+            device
+            if device is not None
+            and backend == "torchcodec"
+            and torch.device(device).type == "cuda"
+            else None
+        )
 
         # `kwargs` contains custom arguments from
         # --media-io-kwargs for this modality, merged with
@@ -119,6 +157,33 @@ class ImageMediaIO(MediaIO[Image.Image | torch.Tensor]):
             "rgba_background_color": self.rgba_background_color,
         }
 
+    def _load_on_device(self, image: Image.Image, data: bytes) -> torch.Tensor | None:
+        """Decode a JPEG on the GPU, or return None to decode on the host:
+        the hardware decoder is unavailable, or the GPU budget is short."""
+        if self.device is None or image.format != "JPEG":
+            return None
+        if not gpu_image_decoding_available():
+            return None
+
+        decoded_bytes = image.width * image.height * 3
+        pool = get_mm_gpu_ipc_pool()
+        lease = None if pool is None else pool.try_acquire(decoded_bytes)
+        if pool is not None and lease is None:
+            note_mm_gpu_fallback(
+                "image decoding",
+                f"needs {decoded_bytes} bytes for the decoded image, "
+                f"{pool.available_bytes} of {pool.total_bytes} free",
+            )
+            return None
+        tensor = decode_image_torchcodec(data, device=self.device)
+        if lease is None:
+            return tensor
+        if tensor is None:
+            lease.release()
+            return None
+        bind_lease_to_tensor(lease, tensor)
+        return tensor
+
     def load_bytes(self, data: bytes) -> MediaWithBytes[Image.Image | torch.Tensor]:
         try:
             # Opening only parses the header, so the limits below are checked
@@ -132,16 +197,25 @@ class ImageMediaIO(MediaIO[Image.Image | torch.Tensor]):
                     f"the maximum of {max_pixels} pixels. Set "
                     f"VLLM_MAX_IMAGE_PIXELS to increase this limit."
                 )
-            if self.decoded_budget is not None:
-                self.decoded_budget.charge(w * h * 4)
-            if (
+            use_torchcodec = (
                 self.image_backend == "torchcodec"
                 and self.image_mode == "RGB"
                 and can_decode_with_torchcodec(image, data)
-                and (tensor := decode_image_torchcodec(data)) is not None
+            )
+            if (
+                use_torchcodec
+                and (tensor := self._load_on_device(image, data)) is not None
             ):
-                io_config = self._io_config(image.mode != self.image_mode)
-                return MediaWithBytes(tensor, data, io_config)
+                return MediaWithBytes(
+                    tensor, data, self._io_config(image.mode != "RGB")
+                )
+            # Only images decoded on the host occupy host memory.
+            if self.decoded_budget is not None:
+                self.decoded_budget.charge(w * h * 4)
+            if use_torchcodec and (tensor := decode_image_torchcodec(data)) is not None:
+                return MediaWithBytes(
+                    tensor, data, self._io_config(image.mode != "RGB")
+                )
             image = normalize_image(image)
             image.load()
             converted = self._convert_image_mode(image)

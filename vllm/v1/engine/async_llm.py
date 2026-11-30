@@ -41,6 +41,7 @@ from vllm.inputs import EngineInput, PromptType
 from vllm.logger import configure_logging_if_needed, init_logger
 from vllm.lora.request import LoRARequest
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
+from vllm.multimodal.gpu_ipc_memory import release_inflight_leases
 from vllm.outputs import STREAM_FINISHED, PoolingRequestOutput, RequestOutput
 from vllm.pooling_params import PoolingParams
 from vllm.profiler.wrapper import TorchProfilerWrapper, create_frontend_profiler
@@ -99,6 +100,12 @@ class InputStreamError(Exception):
     def __init__(self, cause: Exception):
         self.cause = cause
         super().__init__(str(cause))
+
+
+def _gpu_lease_key(request: EngineCoreRequest) -> str:
+    """The id under which `InputProcessor` registered a request's frontend GPU
+    lease."""
+    return getattr(request, "external_req_id", None) or request.request_id
 
 
 class AsyncLLM(EngineClient):
@@ -575,7 +582,11 @@ class AsyncLLM(EngineClient):
             child_request.sampling_params = child_params
             child_requests.append(child_request)
 
-        self.check_admission(parent_params.n, parent_request.request_id)
+        try:
+            self.check_admission(parent_params.n, parent_request.request_id)
+        except BaseException:
+            release_inflight_leases(_gpu_lease_key(request))
+            raise
         try:
             for idx, child_request in enumerate(child_requests):
                 self.output_processor.add_request(
@@ -602,7 +613,13 @@ class AsyncLLM(EngineClient):
         if parent_req is None and not self.output_processor.has_request(
             request.request_id
         ):
-            self.check_admission(request_id=request.request_id)
+            try:
+                self.check_admission(request_id=request.request_id)
+            except BaseException:
+                # Nothing will finish this request, so release the frontend GPU
+                # memory held by its multimodal tensors here.
+                release_inflight_leases(_gpu_lease_key(request))
+                raise
 
         # Register locally before the first await so concurrent tasks see this request.
         self.output_processor.add_request(request, prompt, parent_req, index, queue)

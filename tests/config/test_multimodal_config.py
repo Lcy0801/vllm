@@ -784,3 +784,221 @@ def test_auto_video_decode_skipped_without_torchcodec():
         )
         == {}
     )
+
+
+def _shared_device_mm_config(**overrides) -> MultiModalConfig:
+    """A processor on the accelerator, set up for an instance that also runs
+    the language model."""
+    return MultiModalConfig(
+        **{
+            "mm_processor_kwargs": {"device": "cuda"},
+            "mm_tensor_ipc": "torch_shm",
+            "mm_ipc_gpu_memory_gb": 1,
+            **overrides,
+        }
+    )
+
+
+def test_shared_device_mm_processor_accepted_for_supporting_model():
+    """A model whose processor accepts device tensors may run it on the
+    accelerator of a device shared with the language model, once its memory
+    is budgeted and its output handed over as device tensors."""
+    with patch("vllm.platforms.current_platform.device_type", "cuda"):
+        _shared_device_mm_config().validate_mm_processor_device(
+            None, supports_device_processor=True
+        )
+
+
+@pytest.mark.parametrize(
+    ("overrides", "supports_device_processor", "missing"),
+    [
+        ({}, False, "supports_mm_device_processor"),
+        ({"mm_tensor_ipc": "direct_rpc"}, True, "--mm-tensor-ipc=torch_shm"),
+        ({"mm_ipc_gpu_memory_gb": 0}, True, "--mm-ipc-gpu-memory-gb"),
+    ],
+)
+def test_shared_device_mm_processor_names_what_is_missing(
+    overrides: dict, supports_device_processor: bool, missing: str
+):
+    config = _shared_device_mm_config(**overrides)
+
+    with (
+        patch("vllm.platforms.current_platform.device_type", "cuda"),
+        pytest.raises(ValueError, match=missing),
+    ):
+        config.validate_mm_processor_device(
+            None, supports_device_processor=supports_device_processor
+        )
+
+
+@pytest.mark.parametrize(
+    ("image_kwargs", "processor_device", "budget", "missing"),
+    [
+        ({"device": "cuda"}, "cuda", 1, "image_backend"),
+        (
+            {"image_backend": "torchcodec", "device": "cpu"},
+            "cuda",
+            1,
+            "CUDA devices",
+        ),
+        (
+            {"image_backend": "torchcodec", "device": "cuda"},
+            None,
+            1,
+            r"--mm-processor-device=cuda",
+        ),
+        (
+            {"image_backend": "torchcodec", "device": "cuda"},
+            "cuda",
+            0,
+            r"--mm-ipc-gpu-memory-gb",
+        ),
+    ],
+)
+def test_gpu_image_decoding_needs_device_pipeline(
+    image_kwargs: dict, processor_device: str | None, budget: float, missing: str
+):
+    """Images decoded on the GPU must be processed there and budgeted, or the
+    pixels would just make a round trip through the host."""
+    config = MultiModalConfig(
+        media_io_kwargs={"image": image_kwargs},
+        mm_processor_kwargs=(
+            {} if processor_device is None else {"device": processor_device}
+        ),
+        mm_ipc_gpu_memory_gb=budget,
+    )
+
+    with pytest.raises(ValueError, match=missing):
+        config.validate_gpu_image_decoding()
+
+
+def test_gpu_image_decoding_accepted_with_device_pipeline():
+    config = MultiModalConfig(
+        media_io_kwargs={"image": {"image_backend": "torchcodec", "device": "cuda"}},
+        mm_processor_kwargs={"device": "cuda"},
+        mm_ipc_gpu_memory_gb=1,
+    )
+
+    config.validate_gpu_image_decoding()
+
+
+def test_host_image_decoding_needs_no_device_pipeline():
+    MultiModalConfig(
+        media_io_kwargs={"image": {"image_backend": "torchcodec"}}
+    ).validate_gpu_image_decoding()
+
+
+@pytest.mark.parametrize(
+    ("media_io_kwargs", "processor_device", "expected"),
+    [
+        ({}, None, False),
+        ({}, "cpu", False),
+        ({}, "cuda", True),
+        ({"video": {"backend": "torchcodec"}}, None, False),
+        ({"video": {"backend": "torchcodec", "device": "cpu"}}, None, False),
+        ({"video": {"backend": "torchcodec", "device": "cuda"}}, None, True),
+        ({"video": {"backend": "torchcodec", "device": "cuda:1"}}, None, True),
+        ({"video": {"video_backend": "pynvvideocodec"}}, None, True),
+        ({"image": {"image_backend": "torchcodec"}}, None, False),
+        ({"image": {"image_backend": "torchcodec", "device": "cuda"}}, None, True),
+        (
+            {"image": {"image_backend": "pil", "device": "cuda"}},
+            None,
+            False,
+        ),
+    ],
+)
+def test_use_gpu_frontend(
+    media_io_kwargs: dict, processor_device: str | None, expected: bool
+):
+    """Each of these needs a CUDA context in every API-server process, which
+    the engine must reserve room for."""
+    config = MultiModalConfig(
+        media_io_kwargs=media_io_kwargs,
+        mm_processor_kwargs=(
+            {} if processor_device is None else {"device": processor_device}
+        ),
+    )
+
+    with patch("vllm.platforms.current_platform.device_type", "cuda"):
+        assert config.use_gpu_frontend() is expected
+
+
+def _resolve_mm_image_decode_device(
+    *,
+    ec_role: ECRole | None,
+    budget: float = 1.0,
+    device: str | None = None,
+    image_kwargs: dict | None = None,
+    torchcodec_available: bool = True,
+) -> dict:
+    """Run processor-device then image-decode-device resolution and report
+    the resulting image media IO kwargs."""
+    mm_config = MultiModalConfig(
+        mm_processor_kwargs={} if device is None else {"device": device},
+        mm_tensor_ipc="torch_shm",
+        mm_ipc_gpu_memory_gb=budget,
+        media_io_kwargs={} if image_kwargs is None else {"image": dict(image_kwargs)},
+    )
+    model_config = MagicMock(spec=ModelConfig)
+    model_config.multimodal_config = mm_config
+    vllm_config = MagicMock(spec=VllmConfig)
+    vllm_config.model_config = model_config
+    vllm_config.ec_transfer_config = (
+        None
+        if ec_role is None
+        else ECTransferConfig(ec_connector="ECExampleConnector", ec_role=ec_role)
+    )
+
+    with (
+        patch("vllm.platforms.current_platform.device_type", "cuda"),
+        patch(
+            "vllm.utils.import_utils.has_torchcodec_image_decoding",
+            return_value=torchcodec_available,
+        ),
+    ):
+        VllmConfig._resolve_mm_processor_device(vllm_config)
+        VllmConfig._resolve_mm_image_decode_device(vllm_config)
+    return mm_config.media_io_kwargs.get("image", {})
+
+
+def test_auto_image_decode_uses_nvjpeg_on_budged_encoder_instance():
+    """The processor runs on the accelerator there, so decoded pixels should
+    stay on-device too."""
+    assert _resolve_mm_image_decode_device(ec_role="ec_producer") == {
+        "image_backend": "torchcodec",
+        "device": "cuda",
+    }
+
+
+@pytest.mark.parametrize("ec_role", [None, "ec_consumer", "ec_both"])
+def test_auto_image_decode_stays_on_cpu_off_encoder_instance(ec_role: ECRole | None):
+    assert _resolve_mm_image_decode_device(ec_role=ec_role) == {}
+
+
+def test_auto_image_decode_needs_a_gpu_memory_budget():
+    """GPU decoding is admitted against the frontend budget, so it is not
+    turned on without one."""
+    assert _resolve_mm_image_decode_device(ec_role="ec_producer", budget=0) == {}
+
+
+def test_auto_image_decode_respects_explicit_media_io_kwargs():
+    assert _resolve_mm_image_decode_device(
+        ec_role="ec_producer", image_kwargs={"image_backend": "pil"}
+    ) == {"image_backend": "pil"}
+    assert _resolve_mm_image_decode_device(
+        ec_role="ec_producer", image_kwargs={"device": "cpu"}
+    ) == {"device": "cpu"}
+
+
+def test_auto_image_decode_follows_explicit_processor_device():
+    assert _resolve_mm_image_decode_device(ec_role="ec_producer", device="cpu") == {}
+
+
+def test_auto_image_decode_skipped_without_torchcodec():
+    assert (
+        _resolve_mm_image_decode_device(
+            ec_role="ec_producer", torchcodec_available=False
+        )
+        == {}
+    )

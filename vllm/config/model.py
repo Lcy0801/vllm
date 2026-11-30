@@ -2227,6 +2227,12 @@ class ModelConfig:
         return self._model_info.requires_raw_input_tokens
 
     @property
+    def supports_mm_device_processor(self) -> bool:
+        """Whether the multi-modal processor can run on the accelerator on an
+        instance that also runs the language model."""
+        return self._model_info.supports_mm_device_processor
+
+    @property
     def score_type(self) -> ScoreType:
         """Scoring API handles score/rerank for:
 

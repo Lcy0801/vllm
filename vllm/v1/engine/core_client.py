@@ -683,6 +683,7 @@ class MPClient(EngineCoreClient):
             self.coordinator_input_address: str | None = None
             self.coordinator_output_address: str | None = None
             tensor_queue: Queue | None = None
+            defer_mm_warmup = False
             if client_addresses:
                 # Engines are managed externally to this client.
                 input_address = client_addresses["input_address"]
@@ -749,8 +750,13 @@ class MPClient(EngineCoreClient):
                     # run while fork() is in flight (a live thread holding a
                     # lock would deadlock the forked child), but the
                     # engine-core model load (minutes) that follows is exactly
-                    # what the warmup should overlap with.
-                    self._start_mm_warmup()
+                    # what the warmup should overlap with. The exception is a
+                    # processor on the accelerator of a device shared with the
+                    # language model: its CUDA context would land while the
+                    # engine sizes its KV cache, so it waits for the engines.
+                    defer_mm_warmup = self._mm_warmup_waits_for_engines(vllm_config)
+                    if not defer_mm_warmup:
+                        self._start_mm_warmup()
 
                 self.stats_update_address = addresses.frontend_stats_publish_address
                 if coordinator is not None:
@@ -813,6 +819,9 @@ class MPClient(EngineCoreClient):
                 identities.remove(identity)
                 self._apply_ready_response(payload)
 
+            if defer_mm_warmup:
+                self._start_mm_warmup()
+
             self.core_engine: EngineIdentity = self.core_engines[0]
             self.utility_results: dict[int, AnyFuture] = {}
 
@@ -850,6 +859,20 @@ class MPClient(EngineCoreClient):
 
     def dp_engines_running(self) -> bool:
         return self.engines_running
+
+    @staticmethod
+    def _mm_warmup_waits_for_engines(vllm_config: VllmConfig) -> bool:
+        # Warming up a processor that runs on the accelerator creates the
+        # frontend's CUDA context. On an instance that also runs the language
+        # model, the engine is still sizing its KV cache from free memory at
+        # that point, which would count the context against the cache.
+        model_config = getattr(vllm_config, "model_config", None)
+        if model_config is None or model_config.multimodal_config is None:
+            return False
+        ec_config = vllm_config.ec_transfer_config
+        return model_config.multimodal_config.uses_accelerator_processor() and (
+            ec_config is None or not ec_config.is_encode_only
+        )
 
     def _start_mm_warmup(self) -> None:
         # Called once the engine-core process(es) have been created (forked or

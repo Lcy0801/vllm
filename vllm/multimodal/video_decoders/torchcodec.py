@@ -1,13 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from typing import Literal
+from typing import TYPE_CHECKING, Literal, TypeAlias
 
 import numpy as np
 import numpy.typing as npt
 import torch
 
 from vllm.logger import init_logger
+from vllm.multimodal.gpu_ipc_memory import (
+    bind_lease_to_tensor,
+    get_mm_gpu_ipc_pool,
+    note_mm_gpu_fallback,
+)
 from vllm.platforms import current_platform
 from vllm.utils.import_utils import PlaceholderModule, check_torchcodec_available
 
@@ -25,7 +30,12 @@ except (ImportError, RuntimeError):
         "decoders.VideoDecoder"
     )
 
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
 logger = init_logger(__name__)
+
+_Frames: TypeAlias = npt.NDArray | torch.Tensor
 
 
 def decode_torchcodec(
@@ -37,14 +47,18 @@ def decode_torchcodec(
     num_ffmpeg_threads: int = 0,
     seek_mode: Literal["exact", "approximate"] = "exact",
     device: str = "cpu",
-) -> tuple[npt.NDArray | torch.Tensor, VideoSourceMetadata, list[int], list[int]]:
+) -> tuple[_Frames, VideoSourceMetadata, list[int], list[int]]:
     check_torchcodec_available()
-    decoder = TorchCodecVideoBackendMixin.make_torchcodec_decoder(
-        data,
-        num_ffmpeg_threads=num_ffmpeg_threads,
-        seek_mode=seek_mode,
-        device=device,
-    )
+
+    def make_decoder(decode_device: str) -> "VideoDecoder":
+        return TorchCodecVideoBackendMixin.make_torchcodec_decoder(
+            data,
+            num_ffmpeg_threads=num_ffmpeg_threads,
+            seek_mode=seek_mode,
+            device=decode_device,
+        )
+
+    decoder = make_decoder(device)
     width = decoder.metadata.width or 0
     height = decoder.metadata.height or 0
     check_frame_pixel_limit(width, height)
@@ -55,10 +69,79 @@ def decode_torchcodec(
         source=source, target=target, **sampling_kwargs
     )
     charge_sampled_frames(len(frame_idx), width, height)
-    frames, valid = TorchCodecVideoBackendMixin.decode_torchcodec_frames(
+
+    if torch.device(device).type == "cpu":
+        frames, valid = _decode_frames(decoder, frame_idx, device)
+        return frames, source, frame_idx, valid
+
+    frames_bytes = len(frame_idx) * height * width * 3
+    pool = get_mm_gpu_ipc_pool()
+    lease = None if pool is None else pool.try_acquire(frames_bytes)
+    if pool is not None and lease is None:
+        note_mm_gpu_fallback(
+            "video decoding",
+            f"needs {frames_bytes} bytes for the decoded frames, "
+            f"{pool.available_bytes} of {pool.total_bytes} free",
+        )
+        device = "cpu"
+        decoder = make_decoder(device)
+
+    try:
+        frames, valid = _decode_frames_with_retry(
+            decoder, make_decoder, frame_idx, device
+        )
+    except Exception:
+        if device == "cpu":
+            raise
+        logger.warning(
+            "torchcodec could not decode the video on the GPU; decoding it on "
+            "the CPU instead.",
+            exc_info=True,
+        )
+        if lease is not None:
+            lease.release()
+            lease = None
+        device = "cpu"
+        frames, valid = _decode_frames(make_decoder(device), frame_idx, device)
+
+    if lease is not None:
+        if isinstance(frames, torch.Tensor) and not frames.is_cpu:
+            bind_lease_to_tensor(lease, frames)
+        else:
+            # torchcodec fell back to the CPU for this video (`cpu_fallback`).
+            lease.release()
+    return frames, source, frame_idx, valid
+
+
+def _decode_frames(
+    decoder: "VideoDecoder", frame_idx: list[int], device: str
+) -> tuple[_Frames, list[int]]:
+    return TorchCodecVideoBackendMixin.decode_torchcodec_frames(
         decoder, frame_idx, device=device
     )
-    return frames, source, frame_idx, valid
+
+
+def _decode_frames_with_retry(
+    decoder: "VideoDecoder",
+    make_decoder: "Callable[[str], VideoDecoder]",
+    frame_idx: list[int],
+    device: str,
+) -> tuple[_Frames, list[int]]:
+    """Decode on `device`, retrying once on a fresh decoder: the hardware
+    decoder fails intermittently on valid input."""
+    for attempt in range(2):
+        try:
+            return _decode_frames(decoder, frame_idx, device)
+        except Exception:
+            if attempt:
+                raise
+            logger.debug(
+                "torchcodec failed to decode a video on the GPU; retrying on "
+                "a fresh decoder.",
+                exc_info=True,
+            )
+            decoder = make_decoder(device)
+    raise AssertionError("unreachable")
 
 
 class TorchCodecVideoBackendMixin:
@@ -114,7 +197,7 @@ class TorchCodecVideoBackendMixin:
         frame_indices: list[int],
         *,
         device: str = "cpu",
-    ) -> tuple[npt.NDArray | torch.Tensor, list[int]]:
+    ) -> tuple[_Frames, list[int]]:
         """Decode the requested indices in one batched, index-exact call."""
         if not frame_indices:
             return np.empty((0,), dtype=np.uint8), []

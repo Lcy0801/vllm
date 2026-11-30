@@ -2,7 +2,16 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import ABC, abstractmethod
 from collections import defaultdict, deque
-from collections.abc import Callable, Generator, ItemsView, Iterable, Mapping, Sequence
+from collections.abc import (
+    Callable,
+    Generator,
+    ItemsView,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from functools import lru_cache
@@ -14,9 +23,12 @@ from typing import (
     Protocol,
     TypeAlias,
     assert_never,
+    cast,
 )
 
+import numpy as np
 import torch
+from PIL import Image
 from transformers.feature_extraction_utils import BatchFeature
 from typing_extensions import TypeVar
 
@@ -33,6 +45,12 @@ from vllm.logger import init_logger
 from vllm.tokenizers import TokenizerLike
 from vllm.utils.collection_utils import flatten_2d_lists, full_groupby
 
+from ..gpu_ipc_memory import (
+    MM_PROCESSOR_WORK_MULTIPLIER,
+    get_mm_gpu_work_pool,
+    move_tensors_to_host,
+    note_mm_gpu_fallback,
+)
 from ..inputs import (
     MultiModalFieldConfig,
     MultiModalFlatField,
@@ -68,6 +86,20 @@ def cached_encode(
         truncation=truncation,
         add_special_tokens=add_special_tokens,
     )
+
+
+def _decoded_bytes(obj: object) -> int:
+    """Size in bytes of the decoded media under `obj`, across any nesting of
+    mappings and sequences."""
+    if isinstance(obj, (np.ndarray, torch.Tensor)):
+        return obj.nbytes
+    if isinstance(obj, Image.Image):
+        return obj.width * obj.height * len(obj.getbands())
+    if isinstance(obj, Mapping):
+        return sum(_decoded_bytes(value) for value in obj.values())
+    if isinstance(obj, (list, tuple)):
+        return sum(_decoded_bytes(item) for item in obj)
+    return 0
 
 
 class _GetMatchIndex(Protocol):
@@ -1380,6 +1412,42 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
         processed_data.update(passthrough_data)
         return self._postprocess_hf_mm_data(hf_data, hf_kwargs, processed_data)
 
+    @contextmanager
+    def _budget_processor_work(
+        self,
+        hf_data: Mapping[str, object],
+        hf_kwargs: Mapping[str, object],
+    ) -> Iterator[tuple[Mapping[str, object], Mapping[str, object]]]:
+        """Charge the processor's transient device memory to the work pool.
+
+        Processor calls are serialized, so the budget is only short when this
+        call's media is too large for the pool; the call then runs on the CPU.
+        """
+        pool = get_mm_gpu_work_pool()
+        if pool is None:
+            yield hf_data, hf_kwargs
+            return
+
+        decoded_bytes = _decoded_bytes(hf_data)
+        lease = pool.try_acquire(decoded_bytes * MM_PROCESSOR_WORK_MULTIPLIER)
+        if lease is None:
+            note_mm_gpu_fallback(
+                "processing",
+                f"needs {MM_PROCESSOR_WORK_MULTIPLIER}x{decoded_bytes} bytes of "
+                f"working memory, {pool.available_bytes} of {pool.total_bytes} free",
+            )
+            yield (
+                cast(dict[str, object], move_tensors_to_host(hf_data)),
+                {
+                    **hf_kwargs,
+                    "device": "cpu",
+                },
+            )
+            return
+
+        with lease:
+            yield hf_data, hf_kwargs
+
     def _apply_hf_processor_main(
         self,
         mm_items: MultiModalDataItems,
@@ -1391,7 +1459,11 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
         )
 
         if hf_data:
-            processed_data = self._call_hf_processor(hf_data, hf_kwargs)
+            with self._budget_processor_work(hf_data, hf_kwargs) as (
+                data,
+                kwargs,
+            ):
+                processed_data = self._call_hf_processor(data, kwargs)
         else:
             processed_data = None
 

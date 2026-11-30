@@ -2000,6 +2000,7 @@ class Qwen3VLForConditionalGeneration(
     supports_encoder_tp_data = True
     supports_tower_connector_lora = True
     supports_mm_device_do_normalize = True
+    supports_mm_device_processor = True
 
     supported_video_pruning_methods = ("evs", "vidcom2")
 

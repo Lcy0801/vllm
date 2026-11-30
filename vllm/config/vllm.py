@@ -2206,6 +2206,7 @@ class VllmConfig:
         self._resolve_mm_embedding_inputs()
         self._resolve_mm_processor_device()
         self._resolve_mm_video_decode_device()
+        self._resolve_mm_image_decode_device()
         self._validate_mm_processor_device()
 
         self._disable_cudagraphs_for_stock_torch_compile()
@@ -3311,8 +3312,60 @@ class VllmConfig:
             device_type,
         )
 
+    def _resolve_mm_image_decode_device(self) -> None:
+        """Default image decoding to torchcodec GPU backend for EPD encoder-only
+        instance with a frontend GPU budget, if the mm processor runs on CUDA.
+
+        The processor consumes the decoded pixels on-device in that case, so
+        keeping them on the GPU skips the host round-trip through the CPU media
+        path. An explicit backend or device choice in `--media-io-kwargs` is
+        left alone, and the default is skipped where torchcodec is unavailable.
+        """
+        if self.model_config is None or self.model_config.multimodal_config is None:
+            return
+        mm_config = self.model_config.multimodal_config
+
+        ec_config = self.ec_transfer_config
+        # An EC producer that is not also a consumer runs no forward pass and
+        # allocates no KV cache, so frontend accelerator work has the device to
+        # itself.
+        if ec_config is None or not ec_config.is_encode_only:
+            return
+
+        device_type = current_platform.device_type
+        if (
+            device_type != "cuda"
+            or mm_config.get_mm_processor_device_type() != device_type
+            # GPU decoding is admitted against this budget.
+            or mm_config.mm_ipc_gpu_memory_gb <= 0
+        ):
+            return
+
+        # User set image backend or device explicitly
+        image_kwargs = mm_config.media_io_kwargs.setdefault("image", {})
+        if "image_backend" in image_kwargs or "device" in image_kwargs:
+            return
+
+        from vllm.utils.import_utils import has_torchcodec_image_decoding
+
+        if not has_torchcodec_image_decoding():
+            logger.info_once(
+                "EPD encoder instance: keeping CPU image decoding because "
+                "torchcodec >= 0.16 is not available."
+            )
+            return
+
+        image_kwargs["image_backend"] = "torchcodec"
+        image_kwargs["device"] = device_type
+        logger.info_once(
+            "EPD encoder instance: decoding JPEG images with nvJPEG "
+            "(torchcodec device=%s).",
+            device_type,
+        )
+
     def _validate_mm_processor_device(self) -> None:
-        """Hand the EC config to `MultiModalConfig`, which owns the rule."""
+        """Hand the EC config and the model's capability to `MultiModalConfig`,
+        which owns the rule."""
         model_config = self.model_config
         if model_config is None:
             return
@@ -3320,7 +3373,11 @@ class VllmConfig:
         if mm_config is None:
             return
 
-        mm_config.validate_mm_processor_device(self.ec_transfer_config)
+        mm_config.validate_mm_processor_device(
+            self.ec_transfer_config,
+            supports_device_processor=model_config.supports_mm_device_processor,
+        )
+        mm_config.validate_gpu_image_decoding()
 
     def _limit_max_model_len_to_draft(self) -> None:
         """Lower max_model_len to the draft model's when the model runner

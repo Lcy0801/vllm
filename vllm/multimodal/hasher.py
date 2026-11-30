@@ -135,6 +135,10 @@ class MultiModalHasher:
             obj.media, (np.ndarray, torch.Tensor)
         ):
             frames = obj.media
+            if isinstance(frames, torch.Tensor) and not frames.is_cpu:
+                # Copying device frames to the host just to hash them defeats
+                # GPU decoding; the encoded bytes identify the media equally.
+                return cls.iter_item_to_bytes("video", obj.original_bytes)
             # Both np.ndarray and torch.Tensor expose .nbytes.
             if frames.nbytes < len(obj.original_bytes):
                 return cls.iter_item_to_bytes("video", frames)

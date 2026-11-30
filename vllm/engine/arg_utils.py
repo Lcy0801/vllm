@@ -1598,7 +1598,13 @@ class EngineArgs:
             "`--mm-tensor-ipc=torch_shm` can carry device tensors, since every "
             "other transport would copy the result back to the host and that "
             'copy costs more than it saves. "auto" resolves to "cpu" '
-            "everywhere else.",
+            "everywhere else.\n\n"
+            "The accelerator can also be requested explicitly on an instance "
+            "that also runs the language model. That requires a model that "
+            "declares `supports_mm_device_processor`, `--mm-tensor-ipc="
+            "torch_shm`, and `--mm-ipc-gpu-memory-gb` greater than 0 to "
+            "reserve GPU memory for the preprocessor; see 'GPU-side "
+            "multimodal preprocessing' in the documentation.",
         )
         multimodal_group.add_argument(
             "--mm-ipc-gpu-memory-gb",
