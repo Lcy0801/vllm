@@ -434,6 +434,11 @@ which commonly occurs in multi-turn conversations.
 Multi-modal processor caching is automatically enabled
 to avoid repeatedly processing the same multi-modal inputs in `BaseMultiModalProcessor`.
 
+When the multi-modal processor runs on the GPU of an instance that also runs
+the language model, the cache lives in pinned host memory and only the API
+server caches; see
+[GPU-side Multimodal Preprocessing](../features/multimodal_inputs.md#gpu-side-multimodal-preprocessing).
+
 ### IPC Caching
 
 Multi-modal IPC caching is automatically enabled when
@@ -502,10 +507,14 @@ Based on the configuration, the content of the multi-modal caches on `P0` and `P
 | lru | Processor Caching | K + V | N/A | N/A | `mm_processor_cache_gb * data_parallel_size` |
 | lru | Key-Replicated Caching | K | K + V | N/A | `mm_processor_cache_gb * api_server_count` |
 | shm | Shared Memory Caching | K | N/A | V | `mm_processor_cache_gb * api_server_count` |
+| any¹ | Processor Caching in host memory | K + V (pinned, host) | N/A | N/A | `mm_processor_cache_gb * api_server_count`, host memory |
 | N/A | Disabled | N/A | N/A | N/A | `0` |
 
 K: Stores the hashes of multi-modal items
 V: Stores the processed tensor data of multi-modal items
+
+¹ With the multi-modal processor on the GPU of an instance that also runs the
+language model, whatever `mm_processor_cache_type` is set to.
 
 ## CPU Resources for GPU Deployments
 

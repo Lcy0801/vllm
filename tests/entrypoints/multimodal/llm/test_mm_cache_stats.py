@@ -7,7 +7,10 @@ import pytest
 import regex as re
 
 from tests.entrypoints.multimodal.conftest import TEST_IMAGE_ASSETS
-from vllm import LLM
+from vllm import LLM, SamplingParams
+from vllm.multimodal.cache import PinnedHostProcessorCache
+from vllm.multimodal.gpu_ipc_memory import iter_tensors
+from vllm.platforms import current_platform
 from vllm.renderers.chat_utils import ChatCompletionMessageParam
 from vllm.v1.metrics import loggers as stat_loggers
 from vllm.v1.metrics.reader import Counter, Metric
@@ -95,3 +98,59 @@ def test_mm_cache_stats(
         runner.llm.chat(_make_messages(image_urls[1]))
         assert _get_mm_cache_stats(runner.llm.get_metrics()) == (5, 1)
         assert _get_mm_cache_log(runner.llm, caplog_vllm) == pytest.approx(0.0)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+@pytest.mark.parametrize("image_urls", [TEST_IMAGE_ASSETS[:2]], indirect=True)
+def test_mm_cache_stats_with_processor_on_accelerator(
+    monkeypatch,
+    num_gpus_available,
+    image_urls,
+    caplog_vllm,
+    vllm_runner,
+):
+    """With the processor on the accelerator, the cache keeps processed items
+    in host memory, and a repeated image is served from it unchanged."""
+    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+    sampling_params = SamplingParams(temperature=0, max_tokens=32, logprobs=5)
+
+    with vllm_runner(
+        "Qwen/Qwen2.5-VL-3B-Instruct",
+        max_model_len=8192,
+        max_num_seqs=5,
+        enforce_eager=True,
+        mm_processor_kwargs={"device": "cuda"},
+        mm_tensor_ipc="torch_shm",
+        mm_ipc_gpu_memory_gb=8,
+        disable_log_stats=False,
+        limit_mm_per_prompt={"image": 1},
+        # A request that reuses cached prompt KV differs numerically from
+        # one that prefills it in full, which at a near tie flips a token.
+        enable_prefix_caching=False,
+    ) as runner:
+        first = runner.llm.chat(_make_messages(image_urls[0]), sampling_params)
+        assert _get_mm_cache_stats(runner.llm.get_metrics()) == (1, 0)
+
+        runner.llm.chat(_make_messages(image_urls[1]), sampling_params)
+        assert _get_mm_cache_stats(runner.llm.get_metrics()) == (2, 0)
+
+        third = runner.llm.chat(_make_messages(image_urls[0]), sampling_params)
+        assert _get_mm_cache_stats(runner.llm.get_metrics()) == (3, 1)
+        assert _get_mm_cache_log(runner.llm, caplog_vllm) == pytest.approx(33.3)
+
+        assert third[0].outputs[0].token_ids == first[0].outputs[0].token_ids
+
+        cache = runner.llm.llm_engine.renderer.mm_processor_cache
+        assert isinstance(cache, PinnedHostProcessorCache)
+        tensors = [
+            tensor
+            for entry in cache._cache.values()
+            for elem in entry.item.values()
+            for tensor in iter_tensors(elem.data)
+        ]
+        assert tensors
+        # Nothing in the cache occupies GPU memory; what was copied from the
+        # GPU is pinned, and the small tensors the processor made on the host
+        # stay as they are.
+        assert all(tensor.is_cpu for tensor in tensors)
+        assert any(tensor.is_pinned() for tensor in tensors)

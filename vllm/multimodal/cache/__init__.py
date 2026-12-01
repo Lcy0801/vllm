@@ -13,6 +13,7 @@ from .factories import (
     processor_only_cache_from_config,
     worker_receiver_cache_from_config,
 )
+from .host import PinnedHostProcessorCache
 from .lru import (
     LruKeyReplicatedReceiverCache,
     LruKeyReplicatedSenderCache,
@@ -27,6 +28,7 @@ __all__ = [
     "BaseMultiModalProcessorCache",
     "BaseMultiModalReceiverCache",
     "MultiModalProcessorOnlyCache",
+    "PinnedHostProcessorCache",
     "LruKeyReplicatedSenderCache",
     "LruKeyReplicatedReceiverCache",
     "ShmObjectStoreReceiverCache",

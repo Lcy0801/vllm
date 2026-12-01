@@ -6,7 +6,7 @@ import threading
 from contextlib import suppress
 from types import SimpleNamespace
 from typing import cast
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import numpy as np
 import pytest
@@ -22,10 +22,13 @@ from vllm.multimodal.cache import (
     LruKeyReplicatedSenderCache,
     MultiModalCacheMissError,
     MultiModalProcessorOnlyCache,
+    PinnedHostProcessorCache,
     ShmObjectStoreReceiverCache,
     ShmObjectStoreSenderCache,
     engine_receiver_cache_from_config,
     processor_cache_from_config,
+    processor_only_cache_from_config,
+    worker_receiver_cache_from_config,
 )
 from vllm.multimodal.cache.base import (
     MultiModalCache,
@@ -33,6 +36,8 @@ from vllm.multimodal.cache.base import (
     MultiModalProcessorCacheItem,
     MultiModalProcessorCacheItemMetadata,
 )
+from vllm.multimodal.cache.host import HostCopier
+from vllm.multimodal.gpu_ipc_memory import copy_tensors_to_pinned
 from vllm.multimodal.hasher import MultiModalHasher
 from vllm.multimodal.inputs import (
     MultiModalBatchedField,
@@ -1465,3 +1470,137 @@ def test_sleep_wake_preserves_mm_cache_consistency():
     llm.wake_up()
     output2 = llm.generate([prompt], sampling_params)
     assert output2[0].outputs[0].text
+
+
+class _FakeEvent:
+    """Stands in for a CUDA event."""
+
+    def __init__(self, done: bool = False) -> None:
+        self.done = done
+        self.synchronizations = 0
+
+    def query(self) -> bool:
+        return self.done
+
+    def synchronize(self) -> None:
+        self.synchronizations += 1
+        self.done = True
+
+
+def _copy_on_insert(event: _FakeEvent) -> HostCopier:
+    """Copies the tensors as the pinned copy does on a GPU, but at once."""
+
+    def to_host(tensors):
+        return [tensor.clone() for tensor in tensors], event
+
+    return to_host
+
+
+def _host_cache(copier: HostCopier, capacity: float = 1) -> PinnedHostProcessorCache:
+    return PinnedHostProcessorCache(
+        _StubModelConfig(mm_processor_cache_gb=capacity), to_host=copier
+    )
+
+
+def _served(cache: PinnedHostProcessorCache, key: str) -> tuple:
+    served = cache.get_cached_item(key)
+    assert served is not None
+    return served
+
+
+def test_host_cache_keeps_a_copy_and_serves_it_on_a_hit():
+    """The request goes on with the item it produced; the cache keeps a
+    separate host copy, and that is what later requests get."""
+    cache = _host_cache(_copy_on_insert(_FakeEvent(done=True)))
+    item = MultiModalKwargsItem.dummy(nbytes=64)
+    updates = [PromptInsertion("dummy", [0], [1]).resolve(0)]
+
+    assert cache.get_and_update_item((item, updates), "A") == (item, updates)
+    assert cache.is_cached_item("A")
+
+    cached_item, cached_updates = _served(cache, "A")
+    assert cached_item is not item
+    assert torch.equal(cached_item["dummy"].data, item["dummy"].data)
+    assert cached_updates is updates
+    assert cache.get_and_update_item((cached_item, cached_updates), "A") == (
+        cached_item,
+        cached_updates,
+    )
+
+    item["dummy"].data.fill_(1)
+    assert not torch.equal(_served(cache, "A")[0]["dummy"].data, item["dummy"].data)
+
+
+def test_host_cache_waits_for_a_pending_copy_only_once():
+    """The request that produced the item does not wait for its copy; the
+    first request served from the cache does, and only once."""
+    event = _FakeEvent()
+    cache = _host_cache(_copy_on_insert(event))
+    item = MultiModalKwargsItem.dummy(nbytes=64)
+
+    cache.get_and_update_item((item, []), "A")
+    assert event.synchronizations == 0
+
+    cached_item, _ = _served(cache, "A")
+    assert event.synchronizations == 1
+    cache.get_and_update_item((cached_item, []), "A")
+    assert event.synchronizations == 1
+
+
+def test_host_cache_keeps_host_items_as_they_are():
+    cache = _host_cache(copy_tensors_to_pinned)
+    item = MultiModalKwargsItem.dummy(nbytes=64)
+
+    cache.get_and_update_item((item, []), "A")
+
+    assert _served(cache, "A")[0]["dummy"].data is item["dummy"].data
+
+
+def test_host_cache_skips_what_does_not_fit_and_tracks_hits():
+    cache = _host_cache(
+        _copy_on_insert(_FakeEvent(done=True)), capacity=1024 / GiB_bytes
+    )
+    big = MultiModalKwargsItem.dummy(nbytes=4096)
+    small = MultiModalKwargsItem.dummy(nbytes=64)
+
+    cache.get_and_update_item((big, []), "big")
+    assert not cache.is_cached_item("big")
+    cache.get_and_update_item((small, []), "small")
+    cache.get_and_update_item((small, []), "small")
+    delta = cache.make_stats(delta=True)
+    assert (delta.total, delta.hits) == (3, 1)
+
+    cache.invalidate("small")
+    assert not cache.is_cached_item("small")
+    cache.get_and_update_item((small, []), "small")
+    cache.clear_cache()
+    assert not cache.is_cached_item("small")
+
+
+def test_processor_cache_is_in_host_memory_on_a_shared_accelerator():
+    """The engine cannot cache what lives in the API server's GPU memory
+    budget, so only the API server caches, in host memory."""
+    mm_config = MultiModalConfig(
+        mm_processor_kwargs={"device": "cuda"}, mm_processor_cache_gb=1
+    )
+    model_config = SimpleNamespace(
+        get_multimodal_config=lambda: mm_config, supports_multimodal_inputs=True
+    )
+    vllm_config = SimpleNamespace(
+        model_config=model_config,
+        ec_transfer_config=None,
+        parallel_config=SimpleNamespace(
+            _api_process_count=1, data_parallel_size=1, data_parallel_external_lb=False
+        ),
+    )
+
+    with patch("vllm.platforms.current_platform.device_type", "cuda"):
+        assert isinstance(
+            processor_cache_from_config(vllm_config), PinnedHostProcessorCache
+        )
+        assert processor_only_cache_from_config(vllm_config) is None
+        assert engine_receiver_cache_from_config(vllm_config) is None
+        assert worker_receiver_cache_from_config(vllm_config, None) is None
+
+        mm_config.mm_processor_cache_gb = 0
+        assert processor_cache_from_config(vllm_config) is None

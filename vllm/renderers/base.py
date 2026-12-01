@@ -218,6 +218,15 @@ class BaseRenderer(ABC, Generic[_T]):
 
         self._mm_cache_stats: MultiModalCacheStats | None = None
 
+        # With the processor on the accelerator, host tensors in its output,
+        # such as entries served from a cache in host memory, are uploaded
+        # before the hand-over to the engine instead of copied into shared
+        # memory on the way.
+        mm_config = config.model_config.multimodal_config
+        self._promote_host_mm_outputs = (
+            mm_config is not None and mm_config.uses_accelerator_processor()
+        )
+
         if config.model_config.supports_multimodal_inputs:
             # Install the process-global GPU memory pool used to gate
             # frontend GPU-side multimodal decoding (no-op when the budget
@@ -1068,7 +1077,9 @@ class BaseRenderer(ABC, Generic[_T]):
 
         self.update_mm_cache_stats()
 
-        lease, mm_kwargs = lease_inflight_mm_kwargs(mm_inputs["mm_kwargs"])
+        lease, mm_kwargs = lease_inflight_mm_kwargs(
+            mm_inputs["mm_kwargs"], promote=self._promote_host_mm_outputs
+        )
         mm_inputs["mm_kwargs"] = mm_kwargs
         if lease is not None:
             mm_inputs["mm_gpu_lease"] = lease

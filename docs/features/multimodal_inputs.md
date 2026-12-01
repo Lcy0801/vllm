@@ -1131,9 +1131,16 @@ frames.
 that does not fit runs on the CPU instead: the media item is decoded on the
 CPU, the preprocessor call is made with host tensors, or the processed output
 is copied to host memory for the engine to upload. Each fallback is logged,
-so frequent fallbacks are a sign to raise the budget. The preprocessor cache
-is disabled in this mode, because its entries would be device tensors outside
-the budget.
+so frequent fallbacks are a sign to raise the budget.
+
+**Cache.** The preprocessor cache stays on in this mode, in pinned host
+memory. Once an item is processed, a copy of the result is written to the
+cache asynchronously, on a CUDA stream of its own, so the request goes on
+without waiting and the cache takes no GPU memory. A later request for the
+same media skips preprocessing and has the cached result uploaded to the GPU.
+`--mm-processor-cache-gb` bounds the pinned host memory of the cache (default
+4 GiB). Only the API server caches; the engine receives the data of every
+request.
 
 **Outputs.** Pixels decoded by nvJPEG or NVDEC differ slightly from what
 libjpeg and FFmpeg produce, and the preprocessor's resize differs slightly

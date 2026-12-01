@@ -393,6 +393,10 @@ class MultiModalConfig:
     resulting in a total memory usage of
     `mm_processor_cache_gb * (api_server_count + data_parallel_size)`.
 
+    When the multi-modal processor runs on the accelerator of an instance
+    that also runs the language model, only the API process caches, in pinned
+    host memory, so the budget applies to host memory there.
+
     A single processed item larger than this budget is served uncached
     (with a warning) instead of failing. Raise this value to cache such items.
 

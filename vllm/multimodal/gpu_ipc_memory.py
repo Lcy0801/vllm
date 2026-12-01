@@ -29,19 +29,20 @@ matching amount out of its KV-cache budget so the headroom physically exists.
 import contextlib
 import threading
 import weakref
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING, TypeVar, cast
 
 import torch
 
 from vllm.logger import init_logger
+from vllm.platforms import current_platform
 from vllm.utils.mem_constants import GiB_bytes
 from vllm.utils.mem_utils import format_gib
 
 if TYPE_CHECKING:
     from vllm.config.multimodal import MultiModalConfig
-    from vllm.multimodal.inputs import MultiModalKwargsItem
+    from vllm.multimodal.inputs import MultiModalFieldElem, MultiModalKwargsItem
 
 logger = init_logger(__name__)
 
@@ -275,35 +276,128 @@ def _collect_device_storages(nested: object, storages: dict[int, int]) -> None:
             _collect_device_storages(item, storages)
 
 
-def move_tensors_to_host(nested: object) -> object:
-    """Copy the device tensors under `nested` to host memory, preserving the
-    nesting of mappings, lists and tuples."""
+def iter_tensors(nested: object) -> Iterator[torch.Tensor]:
+    """Yield the tensors under `nested`, across any nesting of mappings,
+    lists and tuples."""
     if isinstance(nested, torch.Tensor):
-        return nested if nested.is_cpu else nested.cpu()
+        yield nested
+    elif isinstance(nested, Mapping):
+        for value in nested.values():
+            yield from iter_tensors(value)
+    elif isinstance(nested, (list, tuple)):
+        for item in nested:
+            yield from iter_tensors(item)
+
+
+def map_tensors(fn: Callable[[torch.Tensor], torch.Tensor], nested: object) -> object:
+    """Apply `fn` to every tensor under `nested`, preserving the nesting of
+    mappings, lists and tuples."""
+    if isinstance(nested, torch.Tensor):
+        return fn(nested)
     if isinstance(nested, Mapping):
-        return {key: move_tensors_to_host(value) for key, value in nested.items()}
+        return {key: map_tensors(fn, value) for key, value in nested.items()}
     if isinstance(nested, list):
-        return [move_tensors_to_host(item) for item in nested]
+        return [map_tensors(fn, item) for item in nested]
     if isinstance(nested, tuple):
-        return tuple(move_tensors_to_host(item) for item in nested)
+        return tuple(map_tensors(fn, item) for item in nested)
     return nested
 
 
-def _to_host_kwargs_item(
-    item: "MultiModalKwargsItem",
-) -> "MultiModalKwargsItem":
+def move_tensors_to_host(nested: object) -> object:
+    """Copy the device tensors under `nested` to host memory."""
+    return map_tensors(lambda t: t if t.is_cpu else t.cpu(), nested)
+
+
+_COPY_STREAM: torch.cuda.Stream | None = None
+
+
+def copy_tensors_to_pinned(
+    tensors: Sequence[torch.Tensor],
+) -> tuple[list[torch.Tensor], torch.cuda.Event | None]:
+    """Copy the device tensors among `tensors` into pinned host memory without
+    waiting for the copy.
+
+    The copy runs on a stream of its own, so the calling thread returns at
+    once and the compute streams are not held up. The source tensors are
+    registered with that stream, which keeps their memory from being reused
+    before the copy has read it.
+
+    Returns:
+        The host counterparts of `tensors`, in order: a pinned copy for each
+        device tensor and the tensor itself for each host tensor, and the
+        event that fires once every copy has completed, or `None` when there
+        was nothing to copy.
+
+    """
+    sources = [t for t in tensors if not t.is_cpu]
+    if not sources:
+        return list(tensors), None
+    if not current_platform.is_cuda():
+        return [t if t.is_cpu else t.cpu() for t in tensors], None
+
+    stream = _get_copy_stream()
+    stream.wait_stream(torch.cuda.current_stream(sources[0].device))
+    with torch.cuda.stream(stream):
+
+        def to_pinned(tensor: torch.Tensor) -> torch.Tensor:
+            if tensor.is_cpu:
+                return tensor
+            host = torch.empty_like(tensor, device="cpu", pin_memory=True)
+            return host.copy_(tensor, non_blocking=True)
+
+        host = [to_pinned(t) for t in tensors]
+        for source in sources:
+            source.record_stream(stream)
+        done = stream.record_event()
+    return host, done
+
+
+def _get_copy_stream() -> torch.cuda.Stream:
+    """The stream carrying the cache's device-to-host copies, created on
+    first use."""
+    global _COPY_STREAM
+    if _COPY_STREAM is None:
+        _COPY_STREAM = torch.cuda.Stream()
+    return _COPY_STREAM
+
+
+def _elems(mm_kwargs: Mapping[str, Sequence["MultiModalKwargsItem | None"]]):
+    return [
+        elem
+        for items in mm_kwargs.values()
+        if items
+        for item in items
+        if item is not None
+        for elem in item.values()
+    ]
+
+
+def _map_elems(
+    mm_kwargs: _MMKwargs,
+    fn: Callable[["MultiModalFieldElem"], "MultiModalFieldElem"],
+) -> _MMKwargs:
+    """New kwargs whose items hold `fn(elem)` for every element. The original
+    items, which an entry of the processor cache may share, are left alone."""
     from vllm.multimodal.inputs import MultiModalKwargsItem
 
-    return MultiModalKwargsItem(
+    return cast(
+        _MMKwargs,
         {
-            key: replace(elem, data=move_tensors_to_host(elem.data))
-            for key, elem in item.items()
-        }
+            modality: [
+                None
+                if item is None
+                else MultiModalKwargsItem({key: fn(elem) for key, elem in item.items()})
+                for item in items
+            ]
+            for modality, items in mm_kwargs.items()
+        },
     )
 
 
 def lease_inflight_mm_kwargs(
     mm_kwargs: _MMKwargs,
+    *,
+    promote: bool = False,
 ) -> tuple[MultiModalGPUMemoryLease | None, _MMKwargs]:
     """Charge the device tensors in processed multimodal data to the resident
     pool, for as long as the engine holds on to them.
@@ -312,6 +406,16 @@ def lease_inflight_mm_kwargs(
     the engine uploads them. That keeps the GPU preprocessing but gives up the
     zero-copy hand-over. The copy is made in new items so that entries of the
     processor cache, which may share these items, are left untouched.
+
+    Args:
+        mm_kwargs: The processed multimodal data handed to the engine.
+        promote: Whether host tensors that the model reads on the device, such
+            as entries served from a processor cache in host memory, should be
+            uploaded here and charged like any other device tensor. Doing it
+            here keeps the zero-copy hand-over to the engine, which would
+            otherwise copy the tensors into shared memory on its own. The
+            upload waits for the copy, since the engine, in another process,
+            reads the tensor without being able to wait for this process.
 
     Returns:
         The lease to hold until the request finishes, and the kwargs to hand to
@@ -323,20 +427,25 @@ def lease_inflight_mm_kwargs(
     if pool is None:
         return None, mm_kwargs
 
-    elems = [
-        elem
-        for items in mm_kwargs.values()
-        if items
-        for item in items
-        if item is not None
-        for elem in item.values()
-    ]
+    elems = _elems(mm_kwargs)
     nbytes = sum(device_bytes(elem.data) for elem in elems)
+    uploads = [
+        elem
+        for elem in elems
+        if promote
+        and not elem.field.keep_on_cpu
+        and any(t.is_cpu for t in iter_tensors(elem.data))
+    ]
+    nbytes += sum(
+        t.nbytes for elem in uploads for t in iter_tensors(elem.data) if t.is_cpu
+    )
     if nbytes == 0:
         return None, mm_kwargs
 
     lease = pool.try_acquire(nbytes)
     if lease is not None:
+        if uploads:
+            mm_kwargs = _map_elems(mm_kwargs, _upload_elem)
         return lease, mm_kwargs
 
     note_mm_gpu_fallback(
@@ -344,13 +453,26 @@ def lease_inflight_mm_kwargs(
         f"needs {nbytes} bytes to keep the processed media on the GPU, "
         f"{pool.available_bytes} of {pool.total_bytes} free",
     )
-    host_kwargs = {
-        modality: [
-            None if item is None else _to_host_kwargs_item(item) for item in items
-        ]
-        for modality, items in mm_kwargs.items()
-    }
-    return None, cast("_MMKwargs", host_kwargs)
+    # Host tensors are copied too: a processor cache entry that reached the
+    # engine would have its storage moved into shared memory on the way.
+    return None, _map_elems(mm_kwargs, _private_host_elem)
+
+
+def _upload_elem(elem: "MultiModalFieldElem") -> "MultiModalFieldElem":
+    # The copy waits for the upload: the engine reads the tensor in another
+    # process, which cannot wait for this one's stream.
+    if elem.field.keep_on_cpu:
+        return elem
+    return replace(
+        elem, data=map_tensors(lambda t: t if not t.is_cpu else t.to("cuda"), elem.data)
+    )
+
+
+def _private_host_elem(elem: "MultiModalFieldElem") -> "MultiModalFieldElem":
+    return replace(
+        elem,
+        data=map_tensors(lambda t: t.cpu() if not t.is_cpu else t.clone(), elem.data),
+    )
 
 
 def register_inflight_lease(request_id: str, lease: MultiModalGPUMemoryLease) -> None:

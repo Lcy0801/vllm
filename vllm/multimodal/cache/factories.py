@@ -10,6 +10,7 @@ from .base import (
     BaseMultiModalReceiverCache,
     MultiModalProcessorOnlyCache,
 )
+from .host import PinnedHostProcessorCache
 from .lru import (
     LruKeyReplicatedReceiverCache,
     LruKeyReplicatedSenderCache,
@@ -22,7 +23,7 @@ from .shm import (
 
 def _get_cache_type(
     vllm_config: VllmConfig,
-) -> Literal[None, "processor_only", "lru", "shm"]:
+) -> Literal[None, "processor_only", "lru", "shm", "host_pinned"]:
     model_config = vllm_config.model_config
     if not model_config.supports_multimodal_inputs:
         return None
@@ -36,9 +37,10 @@ def _get_cache_type(
     if mm_config.uses_accelerator_processor() and (
         ec_config is None or not ec_config.is_encode_only
     ):
-        # Entries would be device tensors held for as long as they stay
-        # cached, outside the frontend GPU memory budget.
-        return None
+        # The processed tensors are on the accelerator. Only the API server
+        # caches them, in host memory: the engine's copy would be GPU memory
+        # outside the frontend's budget.
+        return "host_pinned"
 
     # Check if IPC caching is supported.
     parallel_config = vllm_config.parallel_config
@@ -63,6 +65,8 @@ def processor_cache_from_config(
         return None
     elif cache_type == "processor_only":
         return MultiModalProcessorOnlyCache(vllm_config.model_config)
+    elif cache_type == "host_pinned":
+        return PinnedHostProcessorCache(vllm_config.model_config)
     elif cache_type == "lru":
         return LruKeyReplicatedSenderCache(vllm_config.model_config)
     elif cache_type == "shm":
@@ -76,7 +80,7 @@ def processor_only_cache_from_config(
 ) -> MultiModalProcessorOnlyCache | None:
     """Return a `MultiModalProcessorOnlyCache`, if enabled."""
     cache_type = _get_cache_type(vllm_config)
-    if cache_type is None:
+    if cache_type in (None, "host_pinned"):
         return None
 
     return MultiModalProcessorOnlyCache(vllm_config.model_config)
@@ -87,7 +91,7 @@ def engine_receiver_cache_from_config(
 ) -> BaseMultiModalReceiverCache | None:
     """Return a `BaseMultiModalReceiverCache` for the engine process."""
     cache_type = _get_cache_type(vllm_config)
-    if cache_type in (None, "processor_only", "shm"):
+    if cache_type in (None, "processor_only", "shm", "host_pinned"):
         return None
     elif cache_type == "lru":
         return LruKeyReplicatedReceiverCache(vllm_config.model_config)
@@ -101,7 +105,7 @@ def worker_receiver_cache_from_config(
 ) -> BaseMultiModalReceiverCache | None:
     """Return a `BaseMultiModalReceiverCache` for the worker process."""
     cache_type = _get_cache_type(vllm_config)
-    if cache_type in (None, "processor_only", "lru"):
+    if cache_type in (None, "processor_only", "lru", "host_pinned"):
         return None
     elif cache_type == "shm":
         if shared_worker_lock is None:
