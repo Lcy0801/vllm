@@ -3,7 +3,7 @@
 
 import threading
 from abc import ABC, abstractmethod
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Generic, TypeVar, cast
@@ -124,6 +124,67 @@ class MediaWithBytes(Generic[_T]):
     def __getattr__(self, name: str):
         """Delegate attribute access to the underlying media object."""
         return getattr(self.media, name)
+
+
+@dataclass
+class EncodedMedia(Generic[_T]):
+    """A media item in its encoded form, carried in place of the decoded
+    [`MediaWithBytes`][vllm.multimodal.media.base.MediaWithBytes] when the
+    processor output of the item is already cached.
+
+    It hashes to the same key as the decoded item, so the cache identity does
+    not depend on decoding. The item decodes through `decoder` on first use,
+    which only happens if the cache entry is gone by the time it is needed;
+    until then, hashing it and asking whether it is `None` leave it encoded.
+    Like `MediaWithBytes`, it stands in for the media once decoded.
+
+    Args:
+        modality: The modality of the item, `"image"` or `"video"`.
+        data: The encoded bytes, as `original_bytes` of the decoded item.
+        io_config: Decode settings that alter the media relative to `data`,
+            as in `MediaWithBytes`.
+        decoder: Produces the decoded item; absent for an item only hashed.
+
+    """
+
+    modality: str
+    data: bytes = field(repr=False)
+    io_config: dict[str, Any] | None = None
+    decoder: Callable[[], MediaWithBytes[_T]] | None = field(default=None, repr=False)
+
+    _decoded: MediaWithBytes[_T] | None = field(default=None, init=False, repr=False)
+    _lock: threading.Lock = field(
+        default_factory=threading.Lock, init=False, repr=False
+    )
+
+    def load(self) -> MediaWithBytes[_T]:
+        """The decoded item, decoding it if that has not happened yet."""
+        if self._decoded is None:
+            assert self.decoder is not None, "An EncodedMedia without a decoder"
+            with self._lock:
+                if self._decoded is None:
+                    self._decoded = self.decoder()
+        return self._decoded
+
+    @property
+    def media(self) -> _T:
+        """The decoded media; decodes the item if that has not happened yet."""
+        return self.load().media
+
+    def __array__(self, *args, **kwargs) -> np.ndarray:
+        return np.array(self.load(), *args, **kwargs)
+
+    def __iter__(self) -> Iterator[Any]:
+        return iter(cast(Iterable[Any], self.load()))
+
+    def __getitem__(self, index: Any) -> Any:
+        return self.load()[index]
+
+    def __getattr__(self, name: str):
+        # Protocol lookups (copying, pickling) must not decode the item.
+        if name.startswith("__"):
+            raise AttributeError(name)
+        return getattr(self.load(), name)
 
 
 class MediaIO(ABC, Generic[_T]):

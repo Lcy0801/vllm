@@ -9,6 +9,7 @@ from vllm.assets.image import ImageAsset
 from vllm.config import ModelConfig
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.cache import MultiModalProcessorOnlyCache
+from vllm.multimodal.media.base import EncodedMedia, MediaWithBytes
 
 
 @pytest.mark.parametrize("model_id", ["llava-hf/llava-onevision-qwen2-0.5b-ov-hf"])
@@ -243,6 +244,47 @@ def test_repeated_image_hits_the_processor_cache():
     assert cache.make_stats().hits > 0
     assert first["prompt_token_ids"] == second["prompt_token_ids"]
     assert first["mm_hashes"] == second["mm_hashes"]
+
+
+def test_undecoded_image_is_decoded_only_if_its_cache_entry_is_gone():
+    """An image left encoded by a cache hit is served from the cache without
+    decoding; once the entry is gone, it decodes and is processed."""
+    model_config = ModelConfig(
+        model="llava-hf/llava-onevision-qwen2-0.5b-ov-hf", model_impl="transformers"
+    )
+    assert model_config.multimodal_config is not None
+    model_config.multimodal_config.mm_processor_cache_gb = 4
+    mm_processor = MULTIMODAL_REGISTRY.create_processor(model_config)
+    cache = MultiModalProcessorOnlyCache(model_config)
+    image = ImageAsset("cherry_blossom").pil_image
+    data = b"cherry_blossom"
+    decodes = []
+
+    def decode():
+        decodes.append(1)
+        return MediaWithBytes(image, data)
+
+    def process(item):
+        return mm_processor(
+            prompt="<image>\nWhat is this?",
+            mm_items=mm_processor.info.parse_mm_data({"image": [item]}),
+            hf_processor_mm_kwargs={},
+            cache=cache,
+        )
+
+    first = process(decode())
+    cached = process(EncodedMedia("image", data, decoder=decode))
+
+    assert decodes == [1]
+    assert cached["mm_hashes"] == first["mm_hashes"]
+    assert cached["mm_kwargs"] == first["mm_kwargs"]
+
+    cache.clear_cache()
+    reprocessed = process(EncodedMedia("image", data, decoder=decode))
+
+    assert decodes == [1, 1]
+    assert reprocessed["mm_hashes"] == first["mm_hashes"]
+    assert reprocessed["prompt_token_ids"] == first["prompt_token_ids"]
 
 
 @pytest.mark.parametrize(

@@ -61,6 +61,7 @@ class _StubRenderer(BaseRenderer):
         self._chat_params_seen: list[ChatParams] = []
         self._eng_prompts: list = []
         self.tokenizer = None
+        self._mm_processor_cache = None
         if model_config is not None:
             self.model_config = model_config
         # The dict `render_messages` hands back. The chat-path merge helper

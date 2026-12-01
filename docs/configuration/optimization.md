@@ -433,6 +433,8 @@ which commonly occurs in multi-turn conversations.
 
 Multi-modal processor caching is automatically enabled
 to avoid repeatedly processing the same multi-modal inputs in `BaseMultiModalProcessor`.
+Images and videos are looked up by their encoded bytes before they are
+decoded, so a cached item skips decoding as well.
 
 When the multi-modal processor runs on the GPU of an instance that also runs
 the language model, the cache lives in pinned host memory and only the API

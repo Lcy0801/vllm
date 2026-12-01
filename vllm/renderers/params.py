@@ -14,6 +14,7 @@ from vllm.utils.import_utils import LazyLoader
 if TYPE_CHECKING:
     import torch
 
+    from vllm.multimodal.processing import PreDecodeCacheLookup
     from vllm.renderers.chat_utils import ChatTemplateContentFormatOption
 else:
     torch = LazyLoader("torch", globals(), "torch")
@@ -110,6 +111,12 @@ class ChatParams:
 
     mm_processor_kwargs: dict[str, Any] | None = None
     """The kwargs to pass to the multi-modal processor."""
+
+    pre_decode_lookup: "PreDecodeCacheLookup | None" = field(
+        default=None, compare=False, repr=False
+    )
+    """Set by the renderer to look the processor cache up before media is
+    decoded; `None` leaves decoding as it is."""
 
     tool_choice: Any | None = None
     """Request-level tool choice for renderers that need API metadata."""

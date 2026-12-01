@@ -49,7 +49,7 @@ from vllm.multimodal.parse import (
     MultiModalUUIDItems,
     parse_mm_uuids,
 )
-from vllm.multimodal.processing import BaseMultiModalProcessor
+from vllm.multimodal.processing import BaseMultiModalProcessor, PreDecodeCacheLookup
 from vllm.multimodal.processing import ProcessorInputs as MMProcessorInputs
 from vllm.multimodal.registry import MultiModalTimingRegistry
 from vllm.tokenizers import TokenizerLike
@@ -998,7 +998,9 @@ class BaseRenderer(ABC, Generic[_T]):
                         parameter="multi_modal_uuids",
                     )
 
-                for i, item in enumerate(data_items):
+                # The items as stored: `get` would decode an item that a
+                # cache hit left encoded.
+                for i, item in enumerate(data_items.get_all_items_for_hash()):
                     if item is None and uuid_items[i] is None:
                         raise VLLMValidationError(
                             f"multi_modal_data[{modality!r}][{i}] is empty but "
@@ -1507,6 +1509,26 @@ class BaseRenderer(ABC, Generic[_T]):
             for prompt in tok_prompts
         ]
 
+    def _pre_decode_lookup(
+        self,
+        chat_params: ChatParams,
+        skip_mm_cache: bool,
+    ) -> PreDecodeCacheLookup | None:
+        """Let chat parsing skip decoding the media whose processed form is
+        in the processor cache."""
+        cache = self.mm_processor_cache
+        if cache is None or skip_mm_cache:
+            return None
+
+        info = self.get_mm_processor().info
+        return PreDecodeCacheLookup(
+            cache=cache,
+            model_id=info.model_id,
+            hash_algorithm=info.ctx.get_mm_config().mm_hasher_algorithm,
+            media_io_kwargs=chat_params.media_io_kwargs or {},
+            mm_processor_kwargs=chat_params.mm_processor_kwargs or {},
+        )
+
     async def render_cmpl_async(
         self,
         prompts: Sequence[DictPrompt | bytes],
@@ -1569,6 +1591,10 @@ class BaseRenderer(ABC, Generic[_T]):
                 chat_params.media_io_kwargs, req_media_io_kwargs
             )
             chat_params = replace(chat_params, media_io_kwargs=merged_media_io_kwargs)
+        chat_params = replace(
+            chat_params,
+            pre_decode_lookup=self._pre_decode_lookup(chat_params, skip_mm_cache),
+        )
 
         rendered = [
             self.render_messages(conversation, chat_params)
@@ -1625,6 +1651,10 @@ class BaseRenderer(ABC, Generic[_T]):
                 chat_params.media_io_kwargs, req_media_io_kwargs
             )
             chat_params = replace(chat_params, media_io_kwargs=merged_media_io_kwargs)
+        chat_params = replace(
+            chat_params,
+            pre_decode_lookup=self._pre_decode_lookup(chat_params, skip_mm_cache),
+        )
 
         rendered = [
             self.render_messages_async(conversation, chat_params)

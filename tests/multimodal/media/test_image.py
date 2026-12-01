@@ -6,7 +6,7 @@ import struct
 import zlib
 from io import BytesIO
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pybase64 as base64
@@ -15,6 +15,7 @@ import torch
 from PIL import Image, features
 from PIL.BlpImagePlugin import BLPFormatError
 
+import vllm.envs as envs
 from vllm.multimodal import image as image_utils
 from vllm.multimodal.gpu_ipc_memory import (
     MultiModalGPUMemoryPool,
@@ -23,9 +24,12 @@ from vllm.multimodal.gpu_ipc_memory import (
 )
 from vllm.multimodal.hasher import MultiModalHasher
 from vllm.multimodal.image import ALLOWED_IMAGE_FORMATS, open_image
-from vllm.multimodal.media import ImageMediaIO, MediaConnector, MediaDecodedBudget
+from vllm.multimodal.media import EncodedMedia, ImageMediaIO, MediaConnector
+from vllm.multimodal.media import MediaDecodedBudget as MediaDecodedBudget
 from vllm.multimodal.media.video import VideoMediaIO
 from vllm.utils.import_utils import has_torchcodec_image_decoding
+
+from ..utils import lookup_caching
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.skip_global_cleanup]
 
@@ -849,3 +853,65 @@ def test_gpu_jpeg_decodes_take_turns(monkeypatch):
 
     assert image_utils.decode_image_torchcodec(b"x", device="cuda") is not None
     assert lock_state_while_decoding == [True]
+
+
+def _encode_png(image: Image.Image) -> bytes:
+    buffer = BytesIO()
+    image.save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def test_load_bytes_returns_cached_item_without_decoding(monkeypatch):
+    """Once the processed form of an image is cached, loading the image again
+    returns its encoded bytes in place of the pixels."""
+    data = _encode_png(Image.new("RGB", (8, 8), (100, 150, 200)))
+    image_io = ImageMediaIO()
+    decoded = image_io.load_bytes(data)
+    decodes: list[bytes] = []
+
+    def decode(image, data):
+        decodes.append(data)
+        return decoded
+
+    monkeypatch.setattr(image_io, "_decode", decode)
+
+    image_io.pre_decode_lookup, _ = lookup_caching("image", decoded)
+    served = image_io.load_bytes(data)
+
+    assert isinstance(served, EncodedMedia)
+    assert decodes == []
+    assert served.load() is decoded
+    assert served.load() is decoded
+    assert decodes == [data]
+
+
+def test_load_bytes_decodes_when_processed_form_is_not_cached(monkeypatch):
+    data = _encode_png(Image.new("RGB", (8, 8), (100, 150, 200)))
+    other = _encode_png(Image.new("RGB", (8, 8), (1, 2, 3)))
+    image_io = ImageMediaIO()
+    decoded = image_io.load_bytes(data)
+    decodes: list[bytes] = []
+
+    def decode(image, data):
+        decodes.append(data)
+        return decoded
+
+    monkeypatch.setattr(image_io, "_decode", decode)
+
+    # The cache holds another image under its own key.
+    image_io.pre_decode_lookup, _ = lookup_caching("image", decoded)
+    image_io.load_bytes(other)
+
+    assert decodes == [other]
+
+
+def test_load_bytes_checks_image_size_before_the_cache_lookup(monkeypatch):
+    """The pixel limit applies to an image whether or not it is cached."""
+    monkeypatch.setattr(envs, "VLLM_MAX_IMAGE_PIXELS", 16)
+    lookup = MagicMock()
+    image_io = ImageMediaIO(pre_decode_lookup=lookup)
+
+    with pytest.raises(ValueError, match="exceed"):
+        image_io.load_bytes(_encode_png(Image.new("RGB", (8, 8))))
+
+    lookup.lookup.assert_not_called()

@@ -10,12 +10,11 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar
 from urllib.request import url2pathname
 
 import aiohttp
 import numpy as np
-import numpy.typing as npt
 import requests
 import torch
 from PIL import Image, UnidentifiedImageError
@@ -36,9 +35,12 @@ from vllm.multimodal.video import get_video_loader_backend_for_processor
 from vllm.utils.registry import ExtensionManager
 
 from .audio import AudioEmbeddingMediaIO, AudioMediaIO
-from .base import MediaDecodedBudget, MediaIO, MediaWithBytes
+from .base import MediaDecodedBudget, MediaIO
 from .image import ImageEmbeddingMediaIO, ImageMediaIO
-from .video import VideoEmbeddingMediaIO, VideoMediaIO
+from .video import VideoEmbeddingMediaIO, VideoMediaIO, _LoadedVideo
+
+if TYPE_CHECKING:
+    from vllm.multimodal.processing import PreDecodeCacheLookup
 
 logger = init_logger(__name__)
 
@@ -174,6 +176,7 @@ class MediaConnector:
         allowed_media_domains: list[str] | None = None,
         decoded_budget: MediaDecodedBudget | None = None,
         download_budget: MediaRequestDownloadBudget | None = None,
+        pre_decode_lookup: "PreDecodeCacheLookup | None" = None,
     ) -> None:
         """Args:
         media_io_kwargs: Additional args passed to process media
@@ -184,6 +187,9 @@ class MediaConnector:
         allowed_local_media_path: A local directory to load media files from.
         allowed_media_domains: If set, only media URLs that belong to this
                                domain can be used for multi-modal inputs.
+        pre_decode_lookup: Looks the processor cache up by encoded bytes, so
+                           that images and videos whose processed form is
+                           cached are not decoded.
 
         """
         super().__init__()
@@ -215,6 +221,7 @@ class MediaConnector:
         self.allowed_media_domains = allowed_media_domains
         self.decoded_budget = decoded_budget
         self.download_budget = download_budget
+        self.pre_decode_lookup = pre_decode_lookup
 
         # Media download cache (opt-in via VLLM_MEDIA_CACHE)
         self._media_cache_dir: str | None = None
@@ -248,6 +255,7 @@ class MediaConnector:
         return ImageMediaIO(
             **({"image_mode": image_mode} | self.media_io_kwargs.get("image", {})),
             decoded_budget=self.decoded_budget,
+            pre_decode_lookup=self.pre_decode_lookup,
         )
 
     def _get_cached_bytes(self, url: str) -> bytes | None:
@@ -595,7 +603,7 @@ class MediaConnector:
         image_mode: str | None = "RGB",
         video_processor: str | None = None,
         video_io_defaults: dict[str, Any] | None = None,
-    ) -> MediaWithBytes[tuple[npt.NDArray, dict[str, Any]]]:
+    ) -> _LoadedVideo:
         """Load video from an HTTP or base64 data URL."""
         image_io = self._image_io(image_mode)
         video_io_kwargs = {
@@ -606,7 +614,9 @@ class MediaConnector:
             video_backend := get_video_loader_backend_for_processor(video_processor)
         ):
             video_io_kwargs["video_backend"] = video_backend
-        video_io = VideoMediaIO(image_io, **video_io_kwargs)
+        video_io = VideoMediaIO(
+            image_io, pre_decode_lookup=self.pre_decode_lookup, **video_io_kwargs
+        )
 
         return self.load_from_url(
             video_url,
@@ -621,7 +631,7 @@ class MediaConnector:
         image_mode: str | None = "RGB",
         video_processor: str | None = None,
         video_io_defaults: dict[str, Any] | None = None,
-    ) -> MediaWithBytes[tuple[npt.NDArray, dict[str, Any]]]:
+    ) -> _LoadedVideo:
         """Asynchronously load video from an HTTP or base64 data URL.
 
         By default, the image is converted into RGB format. Set
@@ -637,7 +647,9 @@ class MediaConnector:
             video_backend := get_video_loader_backend_for_processor(video_processor)
         ):
             video_io_kwargs["video_backend"] = video_backend
-        video_io = VideoMediaIO(image_io, **video_io_kwargs)
+        video_io = VideoMediaIO(
+            image_io, pre_decode_lookup=self.pre_decode_lookup, **video_io_kwargs
+        )
 
         return await self.load_from_url_async(
             video_url,

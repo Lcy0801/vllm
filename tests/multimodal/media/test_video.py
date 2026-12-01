@@ -20,8 +20,9 @@ from vllm.assets.video import (
     video_to_ndarrays,
     video_to_pil_images_list,
 )
-from vllm.multimodal.media import ImageMediaIO, VideoMediaIO
-from vllm.multimodal.media.base import MediaDecodedBudget
+from vllm.multimodal.media import EncodedMedia, ImageMediaIO, VideoMediaIO
+from vllm.multimodal.media.base import MediaDecodedBudget, MediaWithBytes
+from vllm.multimodal.utils import encode_image_url
 from vllm.multimodal.video import (
     PYNVVIDEOCODEC_VIDEO_BACKEND,
     VIDEO_LOADER_REGISTRY,
@@ -32,7 +33,12 @@ from vllm.multimodal.video_decoders.pynvvideocodec import (
     _pynvvc_frames_to_nhwc,
 )
 
-from ..utils import cosine_similarity, create_video_from_image, normalize_image
+from ..utils import (
+    cosine_similarity,
+    create_video_from_image,
+    lookup_caching,
+    normalize_image,
+)
 
 pytestmark = pytest.mark.cpu_test
 
@@ -388,6 +394,58 @@ def _make_jpeg_b64_frames(n: int, width: int = 8, height: int = 8) -> list[str]:
         img.save(buf, format="JPEG")
         frames.append(pybase64.b64encode(buf.getvalue()).decode("ascii"))
     return frames
+
+
+def test_load_bytes_returns_cached_video_without_decoding():
+    """Once the processed form of a video is cached, loading the video again
+    returns its encoded bytes in place of the frames."""
+    data = b"video-bytes"
+    frames = np.zeros((2, 4, 4, 3), dtype=np.uint8)
+    metadata = {"total_num_frames": 2, "fps": 1.0, "frames_indices": [0, 1]}
+    decodes: list[bytes] = []
+    video_io = VideoMediaIO(ImageMediaIO(), num_frames=2)
+
+    def load_bytes(data: bytes, **kwargs):
+        decodes.append(data)
+        return frames, metadata
+
+    video_io.video_loader = SimpleNamespace(load_bytes=load_bytes)
+
+    decoded = video_io.load_bytes(data)
+    video_io.pre_decode_lookup, _ = lookup_caching("video", decoded)
+    served = video_io.load_bytes(data)
+
+    assert isinstance(served, EncodedMedia)
+    assert decodes == [data]
+    np.testing.assert_array_equal(served.load().media[0], frames)
+    assert decodes == [data, data]
+
+
+def test_load_base64_jpeg_frames_skip_the_image_cache():
+    """The JPEG frames of a `video/jpeg` data URL make up a video, so they
+    are decoded outright instead of being looked up as cached images."""
+    frame_url = encode_image_url(Image.new("RGB", (4, 4)))
+    frame_data = frame_url.partition(",")[2]
+    image_io = ImageMediaIO()
+    image_io.pre_decode_lookup, _ = lookup_caching(
+        "image", image_io.decode_base64("image/jpeg", frame_data)
+    )
+    lookup = image_io.pre_decode_lookup
+    lookups = []
+
+    def spying_lookup(encoded, decoder):
+        lookups.append(encoded)
+        return lookup.lookup(encoded, decoder)
+
+    image_io.pre_decode_lookup = SimpleNamespace(lookup=spying_lookup)
+
+    loaded = VideoMediaIO(image_io).load_base64(
+        "video/jpeg", f"{frame_data},{frame_data}"
+    )
+
+    assert lookups == []
+    assert isinstance(loaded, MediaWithBytes)
+    assert loaded.media[0].shape == (2, 4, 4, 3)
 
 
 def test_load_base64_jpeg_returns_metadata():

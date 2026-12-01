@@ -142,6 +142,14 @@ def convert_image_mode(
     return image.convert(to_mode)
 
 
+def image_needs_mode_conversion(image: Image.Image, to_mode: str | None) -> bool:
+    """Whether `convert_image_mode` returns a new image for `image`, which the
+    header of `image` is enough to tell."""
+    if to_mode is None:
+        return False
+    return image.mode != to_mode or (to_mode == "RGB" and _has_transparency(image))
+
+
 # The images torchcodec decodes to the same pixels as Pillow. It differs on
 # alpha (dropped rather than composited onto the background color), CMYK,
 # 16-bit samples and animated images, so those are left to Pillow.

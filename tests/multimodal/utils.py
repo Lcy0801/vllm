@@ -2,11 +2,23 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import io
+from types import SimpleNamespace
 
 import cv2
 import numpy as np
 import numpy.typing as npt
+import torch
 from PIL import Image
+
+from vllm.config.multimodal import MultiModalConfig
+from vllm.multimodal.cache import MultiModalProcessorOnlyCache
+from vllm.multimodal.inputs import (
+    MultiModalFieldElem,
+    MultiModalKwargsItem,
+    MultiModalSharedField,
+)
+from vllm.multimodal.parse import MultiModalDataParser
+from vllm.multimodal.processing import PreDecodeCacheLookup, ProcessorInputs
 
 
 def random_image(rng: np.random.RandomState, min_wh: int, max_wh: int):
@@ -207,3 +219,52 @@ def cosine_similarity(A: npt.NDArray, B: npt.NDArray, axis: int = -1) -> npt.NDA
 def normalize_image(image: npt.NDArray) -> npt.NDArray:
     """Normalize image to [0, 1] range."""
     return image.astype(np.float32) / 255.0
+
+
+MODEL_ID = "test-model"
+
+
+def processor_cache_key(modality: str, item: object, **hash_factors) -> str:
+    """The key the processor derives for `item` of `modality`."""
+    inputs = ProcessorInputs(
+        [],
+        MultiModalDataParser().parse_mm_data({modality: [item]}),
+        hf_processor_mm_kwargs=hash_factors.get("mm_processor_kwargs") or {},
+        media_io_kwargs=hash_factors.get("media_io_kwargs") or {},
+    )
+    return inputs.get_mm_hashes(MODEL_ID, "blake3")[modality][0]
+
+
+def lookup_caching(
+    modality: str,
+    item: object,
+    **hash_factors,
+) -> tuple[PreDecodeCacheLookup, MultiModalProcessorOnlyCache]:
+    """A processor cache that holds `item`, and a lookup of it by encoded
+    bytes."""
+    cache = MultiModalProcessorOnlyCache(
+        SimpleNamespace(
+            get_multimodal_config=lambda: MultiModalConfig(mm_processor_cache_gb=1)
+        )
+    )
+    processed = MultiModalKwargsItem(
+        {
+            "pixel_values": MultiModalFieldElem(
+                data=torch.zeros(16, dtype=torch.int8),
+                field=MultiModalSharedField(batch_size=1),
+            )
+        }
+    )
+    cache.get_and_update_item(
+        (processed, []), processor_cache_key(modality, item, **hash_factors)
+    )
+    return (
+        PreDecodeCacheLookup(
+            cache=cache,
+            model_id=MODEL_ID,
+            hash_algorithm="blake3",
+            media_io_kwargs=hash_factors.get("media_io_kwargs") or {},
+            mm_processor_kwargs=hash_factors.get("mm_processor_kwargs") or {},
+        ),
+        cache,
+    )

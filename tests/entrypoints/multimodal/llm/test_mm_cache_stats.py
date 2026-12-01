@@ -10,6 +10,7 @@ from tests.entrypoints.multimodal.conftest import TEST_IMAGE_ASSETS
 from vllm import LLM, SamplingParams
 from vllm.multimodal.cache import PinnedHostProcessorCache
 from vllm.multimodal.gpu_ipc_memory import iter_tensors
+from vllm.multimodal.media import ImageMediaIO
 from vllm.platforms import current_platform
 from vllm.renderers.chat_utils import ChatCompletionMessageParam
 from vllm.v1.metrics import loggers as stat_loggers
@@ -57,6 +58,20 @@ def _get_mm_cache_log(llm: LLM, caplog_vllm: pytest.LogCaptureFixture) -> float:
     return float(match.group(1))
 
 
+@pytest.fixture
+def image_decodes(monkeypatch) -> list[bytes]:
+    """The bytes of every image whose pixels the frontend decodes."""
+    decodes = []
+    decode = ImageMediaIO._decode
+
+    def counting_decode(self, image, data):
+        decodes.append(data)
+        return decode(self, image, data)
+
+    monkeypatch.setattr(ImageMediaIO, "_decode", counting_decode)
+    return decodes
+
+
 @pytest.mark.parametrize("image_urls", [TEST_IMAGE_ASSETS[:2]], indirect=True)
 @pytest.mark.parametrize("mm_processor_cache_type", ["lru", "shm"])
 def test_mm_cache_stats(
@@ -64,6 +79,7 @@ def test_mm_cache_stats(
     image_urls,
     mm_processor_cache_type,
     caplog_vllm,
+    image_decodes,
     vllm_runner,
 ):
     with vllm_runner(
@@ -75,6 +91,8 @@ def test_mm_cache_stats(
         disable_log_stats=False,
         limit_mm_per_prompt={"image": 2},
     ) as runner:
+        decodes_before = len(image_decodes)
+
         runner.llm.chat(_make_messages(image_urls[0]))
         assert _get_mm_cache_stats(runner.llm.get_metrics()) == (1, 0)
         assert _get_mm_cache_log(runner.llm, caplog_vllm) == pytest.approx(0.0)
@@ -82,10 +100,13 @@ def test_mm_cache_stats(
         runner.llm.chat(_make_messages(image_urls[1]))
         assert _get_mm_cache_stats(runner.llm.get_metrics()) == (2, 0)
         assert _get_mm_cache_log(runner.llm, caplog_vllm) == pytest.approx(0.0)
+        assert len(image_decodes) == decodes_before + 2
 
+        # A cached image is not decoded again.
         runner.llm.chat(_make_messages(image_urls[0]))
         assert _get_mm_cache_stats(runner.llm.get_metrics()) == (3, 1)
         assert _get_mm_cache_log(runner.llm, caplog_vllm) == pytest.approx(33.3)
+        assert len(image_decodes) == decodes_before + 2
 
         # NOTE: This only resets hit rate stats in CachingMetrics
         # The raw queries and hits counts remain unaffected
@@ -94,10 +115,12 @@ def test_mm_cache_stats(
         runner.llm.chat(_make_messages(image_urls[0]))
         assert _get_mm_cache_stats(runner.llm.get_metrics()) == (4, 1)
         assert _get_mm_cache_log(runner.llm, caplog_vllm) == pytest.approx(0.0)
+        assert len(image_decodes) == decodes_before + 3
 
         runner.llm.chat(_make_messages(image_urls[1]))
         assert _get_mm_cache_stats(runner.llm.get_metrics()) == (5, 1)
         assert _get_mm_cache_log(runner.llm, caplog_vllm) == pytest.approx(0.0)
+        assert len(image_decodes) == decodes_before + 4
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
@@ -107,10 +130,11 @@ def test_mm_cache_stats_with_processor_on_accelerator(
     num_gpus_available,
     image_urls,
     caplog_vllm,
+    image_decodes,
     vllm_runner,
 ):
     """With the processor on the accelerator, the cache keeps processed items
-    in host memory, and a repeated image is served from it unchanged."""
+    in host memory, and a repeated image is served from it without decoding."""
     monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
     sampling_params = SamplingParams(temperature=0, max_tokens=32, logprobs=5)
 
@@ -128,15 +152,20 @@ def test_mm_cache_stats_with_processor_on_accelerator(
         # one that prefills it in full, which at a near tie flips a token.
         enable_prefix_caching=False,
     ) as runner:
+        decodes_before = len(image_decodes)
+
         first = runner.llm.chat(_make_messages(image_urls[0]), sampling_params)
         assert _get_mm_cache_stats(runner.llm.get_metrics()) == (1, 0)
 
         runner.llm.chat(_make_messages(image_urls[1]), sampling_params)
         assert _get_mm_cache_stats(runner.llm.get_metrics()) == (2, 0)
+        assert len(image_decodes) == decodes_before + 2
 
+        # A cached image is not decoded again.
         third = runner.llm.chat(_make_messages(image_urls[0]), sampling_params)
         assert _get_mm_cache_stats(runner.llm.get_metrics()) == (3, 1)
         assert _get_mm_cache_log(runner.llm, caplog_vllm) == pytest.approx(33.3)
+        assert len(image_decodes) == decodes_before + 2
 
         assert third[0].outputs[0].token_ids == first[0].outputs[0].token_ids
 

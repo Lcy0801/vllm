@@ -594,6 +594,12 @@ You can pass pre-computed audio embeddings similar to image embeddings:
 
 When using multi-modal inputs, vLLM normally hashes each media item by content to enable caching across requests. You can optionally pass `multi_modal_uuids` to provide your own stable IDs for each item so caching can reuse work across requests without rehashing the raw content.
 
+The cache is consulted before an image or video is decoded: its key is
+computed from the encoded bytes and the decode and preprocessing options of
+the request, so a media item whose processed form is cached is not decoded at
+all. Audio is hashed from its decoded samples and `video/jpeg` frame
+sequences are assembled before the lookup, so those are always decoded.
+
 ??? code
 
     ```python
@@ -1137,7 +1143,8 @@ so frequent fallbacks are a sign to raise the budget.
 memory. Once an item is processed, a copy of the result is written to the
 cache asynchronously, on a CUDA stream of its own, so the request goes on
 without waiting and the cache takes no GPU memory. A later request for the
-same media skips preprocessing and has the cached result uploaded to the GPU.
+same media finds it in the cache before decoding, so it skips decoding and
+preprocessing altogether and has the cached result uploaded to the GPU.
 `--mm-processor-cache-gb` bounds the pinned host memory of the cache (default
 4 GiB). Only the API server caches; the engine receives the data of every
 request.

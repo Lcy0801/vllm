@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from functools import partial
 from io import BytesIO
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pybase64
@@ -30,10 +31,14 @@ from ..image import (
     convert_image_mode,
     decode_image_torchcodec,
     gpu_image_decoding_available,
+    image_needs_mode_conversion,
     normalize_image,
     open_image,
 )
-from .base import MediaDecodedBudget, MediaIO, MediaWithBytes
+from .base import EncodedMedia, MediaDecodedBudget, MediaIO, MediaWithBytes
+
+if TYPE_CHECKING:
+    from vllm.multimodal.processing import PreDecodeCacheLookup
 
 logger = init_logger(__name__)
 
@@ -42,6 +47,25 @@ MAGIC_NUMPY_PREFIX = b"\x93NUMPY"  # https://numpy.org/devdocs/reference/generat
 # Image decoding backends selectable via
 # `--media-io-kwargs '{"image": {"image_backend": ...}}'`.
 IMAGE_BACKENDS = ("pil", "torchcodec")
+
+# An image as loaded: decoded, or left encoded because its processed form
+# is cached.
+_LoadedImage = (
+    MediaWithBytes[Image.Image | torch.Tensor]
+    | EncodedMedia["Image.Image | torch.Tensor"]
+)
+
+# Pillow raises SyntaxError (not OSError) for broken PNG chunks and
+# RuntimeError for undecodable data, e.g. from the AVIF decoder.
+# RuntimeError also covers NotImplementedError (e.g. BLPFormatError)
+# and RecursionError, which here are caused by the input image too.
+_LOAD_ERRORS = (
+    OSError,
+    Image.UnidentifiedImageError,
+    SyntaxError,
+    RuntimeError,
+    Image.DecompressionBombError,
+)
 
 
 class ImageMediaIO(MediaIO[Image.Image | torch.Tensor]):
@@ -76,6 +100,7 @@ class ImageMediaIO(MediaIO[Image.Image | torch.Tensor]):
         image_mode: str | None = "RGB",
         *,
         decoded_budget: MediaDecodedBudget | None = None,
+        pre_decode_lookup: "PreDecodeCacheLookup | None" = None,
         **kwargs,
     ) -> None:
         super().__init__()
@@ -84,6 +109,7 @@ class ImageMediaIO(MediaIO[Image.Image | torch.Tensor]):
         # (i.e. no conversion, alpha channel is preserved as-is).
         self.image_mode = image_mode
         self.decoded_budget = decoded_budget
+        self.pre_decode_lookup = pre_decode_lookup
 
         # The torchcodec backend returns CHW uint8 tensors instead of PIL
         # images, for the images it supports.
@@ -157,6 +183,9 @@ class ImageMediaIO(MediaIO[Image.Image | torch.Tensor]):
             "rgba_background_color": self.rgba_background_color,
         }
 
+    def _io_config_for(self, image: Image.Image) -> dict[str, Any] | None:
+        return self._io_config(image_needs_mode_conversion(image, self.image_mode))
+
     def _load_on_device(self, image: Image.Image, data: bytes) -> torch.Tensor | None:
         """Decode a JPEG on the GPU, or return None to decode on the host:
         the hardware decoder is unavailable, or the GPU budget is short."""
@@ -184,10 +213,23 @@ class ImageMediaIO(MediaIO[Image.Image | torch.Tensor]):
         bind_lease_to_tensor(lease, tensor)
         return tensor
 
-    def load_bytes(self, data: bytes) -> MediaWithBytes[Image.Image | torch.Tensor]:
+    def load_bytes(self, data: bytes) -> _LoadedImage:
+        image = self._open(data)
+
+        if (lookup := self.pre_decode_lookup) is not None and (
+            cached := lookup.lookup(
+                EncodedMedia("image", data, self._io_config_for(image)),
+                partial(self._decode, image, data),
+            )
+        ) is not None:
+            return cached
+
+        return self._decode(image, data)
+
+    def _open(self, data: bytes) -> Image.Image:
+        """Open `data` and check its size against the limits, parsing the
+        header only."""
         try:
-            # Opening only parses the header, so the limits below are checked
-            # before any pixel data is decoded.
             image = open_image(BytesIO(data))
             w, h = image.size
             max_pixels = envs.VLLM_MAX_IMAGE_PIXELS
@@ -197,6 +239,18 @@ class ImageMediaIO(MediaIO[Image.Image | torch.Tensor]):
                     f"the maximum of {max_pixels} pixels. Set "
                     f"VLLM_MAX_IMAGE_PIXELS to increase this limit."
                 )
+        except _LOAD_ERRORS as e:
+            raise ValueError(f"Failed to load image: {e}") from e
+
+        return image
+
+    def _decode(
+        self, image: Image.Image, data: bytes
+    ) -> MediaWithBytes[Image.Image | torch.Tensor]:
+        """Decode the pixels of `data`, which `_open` returned as `image`."""
+        w, h = image.size
+        try:
+            io_config = self._io_config_for(image)
             use_torchcodec = (
                 self.image_backend == "torchcodec"
                 and self.image_mode == "RGB"
@@ -206,40 +260,32 @@ class ImageMediaIO(MediaIO[Image.Image | torch.Tensor]):
                 use_torchcodec
                 and (tensor := self._load_on_device(image, data)) is not None
             ):
-                return MediaWithBytes(
-                    tensor, data, self._io_config(image.mode != "RGB")
-                )
+                return MediaWithBytes(tensor, data, io_config)
             # Only images decoded on the host occupy host memory.
             if self.decoded_budget is not None:
                 self.decoded_budget.charge(w * h * 4)
             if use_torchcodec and (tensor := decode_image_torchcodec(data)) is not None:
-                return MediaWithBytes(
-                    tensor, data, self._io_config(image.mode != "RGB")
-                )
+                return MediaWithBytes(tensor, data, io_config)
             image = normalize_image(image)
             image.load()
             converted = self._convert_image_mode(image)
-        # Pillow raises SyntaxError (not OSError) for broken PNG chunks and
-        # RuntimeError for undecodable data, e.g. from the AVIF decoder.
-        # RuntimeError also covers NotImplementedError (e.g. BLPFormatError)
-        # and RecursionError, which here are caused by the input image too.
-        except (
-            OSError,
-            Image.UnidentifiedImageError,
-            SyntaxError,
-            RuntimeError,
-            Image.DecompressionBombError,
-        ) as e:
+        except _LOAD_ERRORS as e:
             raise ValueError(f"Failed to load image: {e}") from e
 
-        return MediaWithBytes(converted, data, self._io_config(converted is not image))
+        return MediaWithBytes(converted, data, io_config)
 
-    def load_base64(
-        self, media_type: str, data: str
-    ) -> MediaWithBytes[Image.Image | torch.Tensor]:
+    def load_base64(self, media_type: str, data: str) -> _LoadedImage:
         return self.load_bytes(pybase64.b64decode(data, validate=True))
 
-    def load_file(self, filepath: Path) -> MediaWithBytes[Image.Image | torch.Tensor]:
+    def decode_base64(
+        self, media_type: str, data: str
+    ) -> MediaWithBytes[Image.Image | torch.Tensor]:
+        """Decode base64-encoded media whether or not its processed form is
+        cached, for callers that use the pixels themselves."""
+        data_bytes = pybase64.b64decode(data, validate=True)
+        return self._decode(self._open(data_bytes), data_bytes)
+
+    def load_file(self, filepath: Path) -> _LoadedImage:
         return self.load_bytes(filepath.read_bytes())
 
     def encode_base64(

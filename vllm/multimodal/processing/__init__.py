@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from .context import BaseProcessingInfo, InputProcessingContext, TimingContext
 from .dummy_inputs import BaseDummyInputsBuilder
-from .inputs import ProcessorInputs
+from .inputs import PreDecodeCacheLookup, ProcessorInputs
 from .processor import (
     BaseMultiModalProcessor,
     EncDecMultiModalProcessor,
@@ -20,6 +20,7 @@ __all__ = [
     "TimingContext",
     "BaseDummyInputsBuilder",
     "ProcessorInputs",
+    "PreDecodeCacheLookup",
     "BaseMultiModalProcessor",
     "cached_encode",
     "EncDecMultiModalProcessor",

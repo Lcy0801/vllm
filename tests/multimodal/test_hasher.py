@@ -14,7 +14,8 @@ from PIL import Image, ImageDraw, ImageOps
 
 from vllm.config.multimodal import MMHasherAlgorithm
 from vllm.multimodal.hasher import MultiModalHasher
-from vllm.multimodal.media.base import MediaWithBytes
+from vllm.multimodal.image import open_image
+from vllm.multimodal.media.base import EncodedMedia, MediaWithBytes
 from vllm.multimodal.media.image import ImageMediaIO
 from vllm.multimodal.parse import MultiModalDataParser
 
@@ -117,6 +118,8 @@ def test_hash_collision_array_shape():
 
 
 def test_hash_collision_video_num_frames():
+    """A video is keyed by its encoded bytes, so two samplings of the same
+    video are told apart by the `num_frames` they were decoded with."""
     source = b"x" * 100
 
     def item_for_hash(num_frames: int):
@@ -135,8 +138,55 @@ def test_hash_collision_video_num_frames():
         return items.get_all_items_for_hash()[0]
 
     hasher = MultiModalHasher
-    assert hasher.hash_kwargs("blake3", video=item_for_hash(2)) != hasher.hash_kwargs(
-        "blake3", video=item_for_hash(4)
+    two, four = item_for_hash(2), item_for_hash(4)
+    assert hasher.hash_kwargs("blake3", video=two) == hasher.hash_kwargs(
+        "blake3", video=four
+    )
+
+    def hash_with_frames(item, num_frames: int):
+        return hasher.hash_kwargs(
+            "blake3", video=item, media_io_kwargs={"video": {"num_frames": num_frames}}
+        )
+
+    assert hash_with_frames(two, 2) != hash_with_frames(four, 4)
+
+
+@pytest.mark.parametrize("image_mode", ["RGB", "RGBA"])
+def test_hash_encoded_image_matches_loaded_image(image_mode):
+    """The key of an image is computable from its bytes and header alone, so
+    the processor cache can be looked up before the pixels are decoded."""
+    buffer = BytesIO()
+    Image.new(image_mode, (8, 8), (1, 2, 3, 4) if image_mode == "RGBA" else None).save(
+        buffer, format="PNG"
+    )
+    data = buffer.getvalue()
+
+    image_io = ImageMediaIO()
+    loaded = image_io.load_bytes(data)
+    encoded: EncodedMedia[Image.Image] = EncodedMedia(
+        "image", data, image_io._io_config_for(open_image(BytesIO(data)))
+    )
+
+    assert MultiModalHasher.hash_kwargs("blake3", image=loaded) == (
+        MultiModalHasher.hash_kwargs("blake3", image=encoded)
+    )
+    assert loaded.io_config == encoded.io_config
+
+
+def test_hash_encoded_video_matches_decoded_video():
+    """A video's key covers its bytes, not the frames and metadata a decode
+    produces from them, so the processor cache can be looked up first."""
+    source = b"x" * 100
+    frames = np.zeros((2, 8, 8, 3), dtype=np.uint8)
+    metadata = {"total_num_frames": 2, "fps": 1.0, "frames_indices": [0, 1]}
+    video = MediaWithBytes((frames, metadata), source)
+
+    items = MultiModalDataParser()._parse_video_data([video])
+    assert items is not None
+
+    hasher = MultiModalHasher
+    assert hasher.hash_kwargs("blake3", video=items.get_item_for_hash(0)) == (
+        hasher.hash_kwargs("blake3", video=EncodedMedia("video", source))
     )
 
 

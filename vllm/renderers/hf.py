@@ -1248,6 +1248,7 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
             content_format=self._resolve_content_format(params),
             media_io_kwargs=params.media_io_kwargs,
             mm_processor_kwargs=params.mm_processor_kwargs,
+            pre_decode_lookup=params.pre_decode_lookup,
         )
 
         # prompt_embeds tensors are carried by the tracker through mm_data,
@@ -1365,6 +1366,7 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
             content_format=self._resolve_content_format(params),
             media_io_kwargs=params.media_io_kwargs,
             mm_processor_kwargs=params.mm_processor_kwargs,
+            pre_decode_lookup=params.pre_decode_lookup,
         )
 
         prompt_embeds_tensors: list[torch.Tensor] | None = None

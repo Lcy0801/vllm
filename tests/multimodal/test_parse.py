@@ -7,6 +7,7 @@ from PIL import Image
 
 from vllm.multimodal.hasher import MultiModalHasher
 from vllm.multimodal.image import convert_image_mode
+from vllm.multimodal.media.base import EncodedMedia, MediaWithBytes
 from vllm.multimodal.parse import (
     AudioProcessorItems,
     ImageProcessorItems,
@@ -279,3 +280,68 @@ def test_cached_audio_items_preserve_positions_during_resampling():
     assert items.get(2) is None
     assert len(items.get(1)) == 32
     np.testing.assert_array_equal(items.get(3), waveform)
+
+
+def _undecoded(modality: str, decoded, decodes: list) -> EncodedMedia:
+    def decode():
+        decodes.append(modality)
+        return MediaWithBytes(decoded, b"bytes")
+
+    return EncodedMedia(modality, b"bytes", decoder=decode)
+
+
+def test_parse_mm_data_keeps_undecoded_items_until_they_are_used():
+    """An item left encoded by a cache hit stays so while it is hashed, and
+    decodes once the processor asks for the media."""
+    image = Image.new("RGB", (4, 4))
+    video = np.zeros((2, 4, 4, 3), dtype=np.uint8)
+    decodes: list[str] = []
+    encoded_image = _undecoded("image", image, decodes)
+    encoded_video = _undecoded("video", video, decodes)
+    mm_items = MultiModalDataParser().parse_mm_data(
+        {"image": [encoded_image], "video": [encoded_video]}
+    )
+
+    assert mm_items["image"].get_item_for_hash(0) is encoded_image
+    video_for_hash = mm_items["video"].get_item_for_hash(0)
+    assert isinstance(video_for_hash, EncodedMedia)
+    assert video_for_hash.data == encoded_video.data
+    assert decodes == []
+
+    assert mm_items["image"].get(0) is image
+    assert mm_items["video"].get_processor_data() == {"videos": [video]}
+    assert decodes == ["image", "video"]
+
+
+@pytest.mark.parametrize("video_needs_metadata", [True, False])
+def test_parse_mm_data_decodes_undecoded_video_as_the_model_needs(
+    video_needs_metadata,
+):
+    """An undecoded video stays so while it is parsed, then decodes to what
+    the processor expects: with its metadata only if the model needs it."""
+    frames = np.zeros((2, 4, 4, 3), dtype=np.uint8)
+    decoded: list[str] = []
+
+    def decode():
+        decoded.append("video")
+        return MediaWithBytes((frames, {"fps": 1.0}), b"bytes")
+
+    encoded = EncodedMedia("video", b"bytes", decoder=decode)
+    video_items = MultiModalDataParser(
+        video_needs_metadata=video_needs_metadata
+    ).parse_mm_data({"video": [encoded]})["video"]
+
+    assert isinstance(video_items, VideoProcessorItems)
+    assert isinstance(video_items.get_item_for_hash(0), EncodedMedia)
+    assert decoded == []
+
+    video = video_items.get(0)
+    assert video is not None
+    assert decoded == ["video"]
+    if video_needs_metadata:
+        frames_decoded, metadata = video
+        assert metadata == {"fps": 1.0}
+    else:
+        frames_decoded = video
+    np.testing.assert_array_equal(frames_decoded, frames)
+    assert video_items.get_processor_data() == {"videos": [video]}

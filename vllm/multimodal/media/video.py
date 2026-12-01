@@ -3,7 +3,7 @@
 from functools import partial
 from io import BytesIO
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import numpy.typing as npt
@@ -26,8 +26,11 @@ from ..video_decoders import (
     charging_sampled_frames,
     incompatible_backend_options,
 )
-from .base import MediaIO, MediaWithBytes
+from .base import EncodedMedia, MediaIO, MediaWithBytes
 from .image import MAGIC_NUMPY_PREFIX, ImageMediaIO
+
+if TYPE_CHECKING:
+    from vllm.multimodal.processing import PreDecodeCacheLookup
 
 logger = init_logger(__name__)
 
@@ -39,7 +42,15 @@ def _frame_to_hwc(frame: MediaWithBytes[Image.Image | torch.Tensor]) -> npt.NDAr
     return np.asarray(frame)
 
 
-class VideoMediaIO(MediaIO[MediaWithBytes[tuple[DecodedFrames, dict[str, Any]]]]):
+# A video as loaded: decoded, or left encoded because its processed form is
+# cached.
+_LoadedVideo = (
+    MediaWithBytes[tuple[DecodedFrames, dict[str, Any]]]
+    | EncodedMedia["tuple[DecodedFrames, dict[str, Any]]"]
+)
+
+
+class VideoMediaIO(MediaIO[_LoadedVideo]):
     """Configuration values can be user-provided either by --media-io-kwargs or
     by the runtime API field "media_io_kwargs". Ensure proper validation and
     error handling.
@@ -107,12 +118,15 @@ class VideoMediaIO(MediaIO[MediaWithBytes[tuple[DecodedFrames, dict[str, Any]]]]
         self,
         image_io: ImageMediaIO,
         num_frames: int = 32,
+        *,
+        pre_decode_lookup: "PreDecodeCacheLookup | None" = None,
         **kwargs,
     ) -> None:
         super().__init__()
 
         self.image_io = image_io
         self.num_frames = num_frames
+        self.pre_decode_lookup = pre_decode_lookup
         # `kwargs` contains custom arguments from
         # --media-io-kwargs for this modality, merged with
         # per-request runtime media_io_kwargs via merge_kwargs().
@@ -130,7 +144,17 @@ class VideoMediaIO(MediaIO[MediaWithBytes[tuple[DecodedFrames, dict[str, Any]]]]
         self.kwargs = kwargs
         self.video_loader = VIDEO_LOADER_REGISTRY.load(video_loader_backend)
 
-    def load_bytes(
+    def load_bytes(self, data: bytes) -> _LoadedVideo:
+        if (lookup := self.pre_decode_lookup) is not None and (
+            cached := lookup.lookup(
+                EncodedMedia("video", data), partial(self._decode_bytes, data)
+            )
+        ) is not None:
+            return cached
+
+        return self._decode_bytes(data)
+
+    def _decode_bytes(
         self, data: bytes
     ) -> MediaWithBytes[tuple[DecodedFrames, dict[str, Any]]]:
         budget = getattr(self.image_io, "decoded_budget", None)
@@ -154,12 +178,12 @@ class VideoMediaIO(MediaIO[MediaWithBytes[tuple[DecodedFrames, dict[str, Any]]]]
             frames_charge(max(0, decoded_bytes - frames_charge.charged_bytes))
         return MediaWithBytes(video, data)
 
-    def load_base64(
-        self, media_type: str, data: str
-    ) -> MediaWithBytes[tuple[DecodedFrames, dict[str, Any]]]:
+    def load_base64(self, media_type: str, data: str) -> _LoadedVideo:
         if media_type.lower() == "video/jpeg":
+            # The frames make up a video, so the image cache does not apply
+            # to them.
             load_frame = partial(
-                self.image_io.load_base64,
+                self.image_io.decode_base64,
                 "image/jpeg",
             )
 
@@ -222,9 +246,7 @@ class VideoMediaIO(MediaIO[MediaWithBytes[tuple[DecodedFrames, dict[str, Any]]]]
 
         return self.load_bytes(pybase64.b64decode(data, validate=True))
 
-    def load_file(
-        self, filepath: Path
-    ) -> MediaWithBytes[tuple[DecodedFrames, dict[str, Any]]]:
+    def load_file(self, filepath: Path) -> _LoadedVideo:
         with filepath.open("rb") as f:
             data = f.read()
 

@@ -34,7 +34,10 @@ from vllm.multimodal.inputs import (
     VisionChunkVideo,
 )
 from vllm.multimodal.media.base import MediaDecodedBudget
-from vllm.multimodal.processing import BaseMultiModalProcessor
+from vllm.multimodal.processing import (
+    BaseMultiModalProcessor,
+    PreDecodeCacheLookup,
+)
 from vllm.transformers_utils.processor import get_video_processor_cls_name
 from vllm.utils import random_uuid
 from vllm.utils.collection_utils import is_list_of, is_list_of_numbers
@@ -234,11 +237,13 @@ class BaseMultiModalItemTracker(ABC, Generic[_T]):
         self,
         model_config: ModelConfig,
         media_io_kwargs: dict[str, dict[str, Any]] | None = None,
+        pre_decode_lookup: PreDecodeCacheLookup | None = None,
     ):
         super().__init__()
 
         self._model_config = model_config
         self._media_io_kwargs = media_io_kwargs
+        self._pre_decode_lookup = pre_decode_lookup
 
         self._items_by_modality = defaultdict[str, list[_T]](list)
         # Track original modality for each vision_chunk item (image or video)
@@ -269,6 +274,10 @@ class BaseMultiModalItemTracker(ABC, Generic[_T]):
     @property
     def media_io_kwargs(self) -> dict[str, dict[str, Any]] | None:
         return self._media_io_kwargs
+
+    @property
+    def pre_decode_lookup(self) -> PreDecodeCacheLookup | None:
+        return self._pre_decode_lookup
 
     @cached_property
     def video_io_defaults(self) -> dict[str, Any]:

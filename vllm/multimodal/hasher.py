@@ -6,6 +6,7 @@ import hashlib
 import pickle
 import uuid
 from collections.abc import Callable, Iterable
+from typing import Any
 
 import numpy as np
 import torch
@@ -14,7 +15,7 @@ from PIL import Image
 from vllm.config.multimodal import MMHasherAlgorithm
 from vllm.logger import init_logger
 
-from .media import MediaWithBytes
+from .media import EncodedMedia, MediaWithBytes
 
 logger = init_logger(__name__)
 
@@ -114,6 +115,9 @@ class MultiModalHasher:
 
             return cls.iter_item_to_bytes("image", data)
 
+        if isinstance(obj, EncodedMedia):
+            return cls._iter_encoded(obj.modality, obj.data, obj.io_config)
+
         # A 3D tensor is a CHW image decoded by torchcodec; video frames are 4D.
         if isinstance(obj, MediaWithBytes) and (
             isinstance(obj.media, Image.Image)
@@ -124,25 +128,15 @@ class MultiModalHasher:
                 if image_id is not None:
                     return _framed(image_id)
 
-            if obj.io_config:
-                return cls.iter_item_to_bytes(
-                    "image",
-                    {"io_config": obj.io_config, "data": obj.original_bytes},
-                )
-            return cls.iter_item_to_bytes("image", obj.original_bytes)
+            return cls._iter_encoded("image", obj.original_bytes, obj.io_config)
 
+        # The frames are a function of the encoded bytes and of the decode
+        # settings, which are hash factors of their own, so the bytes identify
+        # the video whether it was decoded on the host or on the device.
         if isinstance(obj, MediaWithBytes) and isinstance(
             obj.media, (np.ndarray, torch.Tensor)
         ):
-            frames = obj.media
-            if isinstance(frames, torch.Tensor) and not frames.is_cpu:
-                # Copying device frames to the host just to hash them defeats
-                # GPU decoding; the encoded bytes identify the media equally.
-                return cls.iter_item_to_bytes("video", obj.original_bytes)
-            # Both np.ndarray and torch.Tensor expose .nbytes.
-            if frames.nbytes < len(obj.original_bytes):
-                return cls.iter_item_to_bytes("video", frames)
-            return cls.iter_item_to_bytes("video", obj.original_bytes)
+            return cls._iter_encoded("video", obj.original_bytes, None)
 
         if isinstance(obj, torch.Tensor):
             tensor_obj: torch.Tensor = obj.detach().cpu()
@@ -190,6 +184,20 @@ class MultiModalHasher:
         )
 
         return _framed(pickle.dumps(obj))
+
+    @classmethod
+    def _iter_encoded(
+        cls,
+        modality: str,
+        data: bytes,
+        io_config: dict[str, Any] | None,
+    ) -> Iterable[bytes | memoryview]:
+        """Yield the digest input of a media item known by its encoded bytes."""
+        if io_config:
+            return cls.iter_item_to_bytes(
+                modality, {"io_config": io_config, "data": data}
+            )
+        return cls.iter_item_to_bytes(modality, data)
 
     @classmethod
     def iter_item_to_bytes(

@@ -35,7 +35,7 @@ from .inputs import (
     MultiModalKwargsItems,
     VideoItem,
 )
-from .media import MediaWithBytes
+from .media import EncodedMedia, MediaWithBytes
 from .video import DecodedFrames
 
 _T = TypeVar("_T")
@@ -115,8 +115,10 @@ class ModalityDataItems(ABC, Generic[_T, _I]):
 class ProcessorBatchItems(ModalityDataItems[Sequence[_T], _T]):
     """Base class for data items that are arranged in a list."""
 
-    def _unwrap(self, item: _T | MediaWithBytes[_T]) -> _T:
+    def _unwrap(self, item: _T | MediaWithBytes[_T] | EncodedMedia[_T]) -> _T:
         """Extract media from wrapper if present."""
+        if isinstance(item, EncodedMedia):
+            item = item.load()
         return item.media if isinstance(item, MediaWithBytes) else item
 
     def get_count(self) -> int:
@@ -404,6 +406,9 @@ class VideoProcessorItems(ProcessorBatchItems[HfVideoItem | None]):
         self.metadata = metadata
 
     def _unwrap(self, item: Any) -> Any:
+        if isinstance(item, EncodedMedia):
+            # Decodes to the form a decoded video is stored in.
+            return self._unwrap(item.load().media)
         if isinstance(item, tuple):
             frames, metadata = item
             return super()._unwrap(frames), metadata
@@ -411,11 +416,9 @@ class VideoProcessorItems(ProcessorBatchItems[HfVideoItem | None]):
 
     def get_item_for_hash(self, index: int) -> Any:
         item = self.data[index]
-        if isinstance(item, MediaWithBytes) and isinstance(self.metadata, list):
-            metadata = self.metadata[index]
-            if metadata is not None:
-                return item, metadata
-        return item
+        # Unwrap `(video, metadata)`: the metadata is a function of the
+        # encoded bytes and of the decode settings, which are hash factors.
+        return item[0] if isinstance(item, tuple) else item
 
     def get_num_frames(self, item_idx: int) -> int:
         video = self.get(item_idx)
@@ -771,7 +774,7 @@ class MultiModalDataParser:
         if self.is_embeddings(data):
             return ImageEmbeddingItems(data, self.expected_hidden_size)
 
-        if isinstance(data, (PILImage.Image, MediaWithBytes)) or (
+        if isinstance(data, (PILImage.Image, MediaWithBytes, EncodedMedia)) or (
             isinstance(data, (np.ndarray, torch.Tensor)) and data.ndim == 3
         ):
             data_items = [data]
@@ -828,6 +831,7 @@ class MultiModalDataParser:
         new_videos = list[
             DecodedFrames
             | MediaWithBytes[DecodedFrames]
+            | EncodedMedia[DecodedFrames]
             | tuple[DecodedFrames | MediaWithBytes[DecodedFrames], dict[str, Any]]
             | None
         ]()
@@ -839,21 +843,49 @@ class MultiModalDataParser:
                 new_videos.append(None)
                 metadata_lst.append(None)
                 continue
-            video, metadata = self._get_video_with_metadata(data_item)
-            if isinstance(video, np.ndarray) and any(s < 0 for s in video.strides):
-                video = np.ascontiguousarray(video)
-            if self.video_needs_metadata:
-                if metadata is None:
-                    raise ValueError(
-                        "Video metadata is required but not found in mm input. "
-                        "Please check your video input in `multi_modal_data`"
-                    )
-                new_videos.append((video, metadata))
-            else:
-                new_videos.append(video)
+            if isinstance(data_item, EncodedMedia):
+                new_videos.append(self._defer_video_parsing(data_item))
+                metadata_lst.append(None)
+                continue
+            item, metadata = self._parse_video_item(data_item)
+            new_videos.append(item)
             metadata_lst.append(metadata)
 
         return VideoProcessorItems(new_videos, metadata=metadata_lst)
+
+    def _parse_video_item(
+        self,
+        video: VideoItem,
+    ) -> tuple[
+        DecodedFrames
+        | MediaWithBytes[DecodedFrames]
+        | tuple[DecodedFrames | MediaWithBytes[DecodedFrames], dict[str, Any]],
+        dict[str, Any] | None,
+    ]:
+        """A decoded video as the processor items store it, and its metadata."""
+        video, metadata = self._get_video_with_metadata(video)
+        if isinstance(video, np.ndarray) and any(s < 0 for s in video.strides):
+            video = np.ascontiguousarray(video)
+        if self.video_needs_metadata:
+            if metadata is None:
+                raise ValueError(
+                    "Video metadata is required but not found in mm input. "
+                    "Please check your video input in `multi_modal_data`"
+                )
+            return (video, metadata), metadata
+        return video, metadata
+
+    def _defer_video_parsing(
+        self, encoded: EncodedMedia[DecodedFrames]
+    ) -> EncodedMedia:
+        """`encoded`, set to parse the video once it decodes, which only a
+        cache miss makes happen."""
+
+        def decode():
+            item, _ = self._parse_video_item(encoded.load())
+            return MediaWithBytes(item, encoded.data)
+
+        return EncodedMedia("video", encoded.data, encoded.io_config, decoder=decode)
 
     def _parse_vision_chunk_data(
         self,
