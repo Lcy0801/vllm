@@ -4,6 +4,7 @@
 import gc
 import threading
 import time
+from functools import partial
 from unittest.mock import patch
 
 import pytest
@@ -24,6 +25,7 @@ from vllm.multimodal.gpu_ipc_memory import (
     set_mm_gpu_ipc_pool,
 )
 from vllm.multimodal.inputs import (
+    MultiModalBatchedField,
     MultiModalFieldElem,
     MultiModalKwargsItem,
     MultiModalKwargsItems,
@@ -488,3 +490,22 @@ def test_reserve_mm_ipc_gpu_memory_ignores_host_frontend(monkeypatch):
     )
 
     assert reserve_mm_ipc_gpu_memory(GiB_bytes, mm_config) == GiB_bytes
+
+
+def test_encoder_batch_combines_items_straddling_host_and_device():
+    """A processor that fell back to the host for want of GPU budget hands
+    over host tensors while the other items of the encoder batch are on the
+    device; the batch must still be combined."""
+    field = MultiModalBatchedField()
+    elem = partial(MultiModalFieldElem, field=field)
+
+    host = elem(torch.arange(4, dtype=torch.float32))
+    device = elem(torch.arange(4, dtype=torch.float32, device="cuda") + 4)
+
+    out = field.reduce_data([host, device], device="cuda")
+
+    assert isinstance(out, torch.Tensor)
+    assert out.is_cuda
+    torch.testing.assert_close(
+        out.flatten().cpu(), torch.arange(8, dtype=torch.float32)
+    )

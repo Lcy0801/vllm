@@ -291,6 +291,28 @@ def _nested_tensors_are_cpu(tensors: NestedTensors) -> bool:
     )
 
 
+def _nested_tensors_on_one_device(tensors: NestedTensors) -> NestedTensors:
+    """`tensors` with its host tensors moved to the device the others are on.
+
+    A processor on the accelerator falls back to the host when the frontend's
+    GPU budget is short, so the items of one batch can straddle host and
+    device memory, which `torch.concat` refuses to combine. Nothing moves
+    when the tensors are all on the host or all on one device.
+    """
+    devices = {
+        x.device
+        for x in json_iter_leaves(tensors)
+        if isinstance(x, torch.Tensor) and not x.is_cpu
+    }
+    if not devices or _nested_tensors_are_cpu(tensors):
+        return tensors
+    (device,) = devices
+    return json_map_leaves(
+        lambda x: x.to(device) if isinstance(x, torch.Tensor) and x.is_cpu else x,
+        tensors,
+    )
+
+
 def _is_dense(t: torch.Tensor) -> bool:
     """Whether `t`'s elements fill a contiguous storage range, possibly
     permuted (e.g. a transposed matrix). Such layouts can be copied with
@@ -524,6 +546,8 @@ class BaseMultiModalField(ABC):
             # processor handed it over by IPC). Pinning is a host-memory
             # concept, and `pin_memory()` rejects device tensors outright.
             pin_memory = False
+        if not _nested_tensors_are_cpu(batch):
+            batch = cast(list[NestedTensors], _nested_tensors_on_one_device(batch))
         out = self._reduce_data(batch, pin_memory=pin_memory)
         return _nested_tensors_h2d(out, device=device, pin_memory=pin_memory)
 
